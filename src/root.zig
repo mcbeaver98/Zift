@@ -7,10 +7,12 @@ const apply_options = @import("apply_options.zig");
 const clean_mod = @import("clean.zig");
 const cli = @import("cli.zig");
 const classify = @import("format/detect.zig");
+const extract_mod = @import("extract.zig");
 const integrations = @import("integrations.zig");
 const interrupt = @import("interrupt.zig");
 const prompter = @import("prompter.zig");
 const reasons = @import("reasons.zig");
+const storage = @import("storage.zig");
 const ui = @import("ui.zig");
 const ziff = @import("format/ziff.zig");
 const ziff_file = @import("format/ziff_file.zig");
@@ -93,6 +95,23 @@ pub fn applyDelta(allocator: std.mem.Allocator, io: std.Io, request: ApplyReques
         return apply.reportDeltaReadError(request.out, request.delta_path, err);
     if (kind != .ziff) return error.OnlyZiffSupported;
     return apply.run(allocator, io, request);
+}
+
+pub const ArchiveKind = extract_mod.Kind;
+pub const ArchiveInfo = extract_mod.Info;
+pub const ExtractRequest = extract_mod.Request;
+
+/// Whether `path` is a `.zip` or `.tar.zst`, and (ZIP only) its size once unpacked.
+pub const inspectArchive = extract_mod.inspect;
+
+/// Unpacks a whole `.zip` or `.tar.zst` into a new or empty folder, such as a full game
+/// client. A ZIP's size is checked against the free space first. Problems are explained
+/// on `request.out` (`error.Reported`); if unpacking stops part-way, what it unpacked is removed.
+pub const extractArchive = extract_mod.extract;
+
+/// Free space on the drive holding the folder `path`, or null when Windows can't tell.
+pub fn freeSpace(io: std.Io, path: []const u8) anyerror!?u64 {
+    return storage.available(io, path);
 }
 
 pub const CleanRequest = struct {

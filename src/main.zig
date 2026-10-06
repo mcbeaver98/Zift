@@ -188,4 +188,5 @@ test {
     _ = @import("backup.zig");
     _ = @import("root.zig");
     _ = @import("reasons.zig");
+    _ = @import("extract.zig");
 }

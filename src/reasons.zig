@@ -40,6 +40,8 @@ pub fn text(err: anyerror) ?[]const u8 {
         error.UnsafePath, error.UnsafeLogicalPath, error.DuplicateZipPath, error.DuplicateTarPath, error.PathTooLongForZip => "The archive has unsafe or repeated file names, so it can't be used.",
         error.UnsupportedCompressionMethod => "The archive uses a kind of compression Zift can't read. Repack it as an ordinary .zip or .tar.zst.",
         error.UnsupportedArchive => "This file isn't a .zip or .tar.zst archive.",
+        error.UnsupportedArchiveEntry => "The archive contains links or special files, which Zift doesn't unpack.",
+        error.DestinationNotEmpty => "The folder to unpack into must be new or empty.",
         error.SourcePreflightFailed => "The game folder doesn't match the version this update is for.",
         error.InsufficientApplySpace => "There isn't enough free space on the game's drive for this update.",
         error.InstallChangedDuringConfirmation, error.FileChangedDuringClean, error.ContainerChangedDuringClassification => "Files changed while Zift was working. Close the game and any program using the folder, then try again.",
