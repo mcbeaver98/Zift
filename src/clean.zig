@@ -3,7 +3,6 @@ const std = @import("std");
 const fs = @import("core/fs.zig");
 const builtin = @import("builtin");
 
-const cli = @import("cli.zig");
 const clean_policy = @import("clean_policy.zig");
 const ui = @import("ui.zig");
 const integrations = @import("integrations.zig");
