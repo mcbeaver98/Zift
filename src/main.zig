@@ -183,4 +183,5 @@ test {
     _ = @import("prompter.zig");
     _ = @import("apply_options.zig");
     _ = @import("backup.zig");
+    _ = @import("root.zig");
 }
