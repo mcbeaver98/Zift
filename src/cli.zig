@@ -8,6 +8,7 @@ const ui = @import("ui.zig");
 const interrupt = @import("interrupt.zig");
 const console = @import("console.zig");
 const zstd_c = @import("compression/zstd_c.zig");
+const apply_options = @import("apply_options.zig");
 
 pub const MethodChoice = union(Method) {
     ziff,
@@ -79,6 +80,7 @@ pub const Parsed = struct {
     minimum_memory: bool = false,
     verify_md5: bool = false,
     force: bool = false,
+    backup: ?[]const u8 = null,
     operation: Operation,
 };
 
@@ -124,6 +126,7 @@ pub const Problem = union(enum) {
     invalid_value: struct { option: []const u8, value: []const u8 },
     creation_options_not_applicable,
     format_not_applicable,
+    backup_not_applicable,
     home_not_found,
     path_not_found: []const u8,
     invalid_path: []const u8,
@@ -205,6 +208,15 @@ pub fn parse(
                     .force => options.force = true,
                     .complete_clean => complete_clean = true,
                 }
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--backup")) {
+                const value = it.next() orelse
+                    return .{ .problem = .{ .missing_value = try allocator.dupe(u8, arg) } };
+                options.backup = expandHome(allocator, env, value) catch |err| switch (err) {
+                    error.HomeNotFound => return .{ .problem = .home_not_found },
+                    else => |e| return e,
+                };
                 continue;
             }
             if (value_options.get(arg)) |option| {
@@ -292,6 +304,7 @@ pub fn parse(
 fn resolved(options: Parsed, choices: CreateChoices, operation: Operation) ParseResult {
     var result = options;
     result.operation = operation;
+    if (result.backup != null and std.meta.activeTag(result.operation) != .apply) return .{ .problem = .backup_not_applicable };
     switch (result.operation) {
         .make => |*make| {
             make.choices = choices;
@@ -303,6 +316,20 @@ fn resolved(options: Parsed, choices: CreateChoices, operation: Operation) Parse
         else => if (choices.specified()) return .{ .problem = .creation_options_not_applicable },
     }
     return .{ .ok = result };
+}
+
+/// The update options the flags ask for, or null to show the pre-update menu.
+pub fn applyOptionsFromFlags(parsed: Parsed) ?apply_options.ApplyOptions {
+    if (parsed.automatic) {
+        var options = apply_options.defaults();
+        options.backup_dir = parsed.backup;
+        if (parsed.verify_md5) options.verify = true;
+        if (parsed.force) options.force = true;
+        return options;
+    }
+    if (parsed.assume_yes or parsed.verify_md5 or parsed.force or parsed.backup != null)
+        return .{ .backup_dir = parsed.backup, .verify = parsed.verify_md5, .force = parsed.force };
+    return null;
 }
 
 fn setChoice(allocator: std.mem.Allocator, choices: *CreateChoices, option: ValueOption, name: []const u8, value: []const u8) !?Problem {
@@ -617,6 +644,7 @@ pub fn printProblem(w: *std.Io.Writer, problem: Problem) !void {
         .invalid_value => |invalid| try w.print(" invalid value for {s}: {s}\n", .{ invalid.option, invalid.value }),
         .creation_options_not_applicable => try w.writeAll(" creation options require source and target directories\n"),
         .format_not_applicable => try w.writeAll(" --format requires File Delta or HDiff\n"),
+        .backup_not_applicable => try w.writeAll(" --backup requires a delta and directory\n"),
         .home_not_found => try w.writeAll(" cannot expand ~ because HOME is not set\n"),
         .path_not_found => |path| try writeProblemPath(w, " path not found: ", path),
         .invalid_path => |path| try writeProblemPath(w, " path is not a directory or file: ", path),
@@ -633,7 +661,7 @@ fn writeProblemPath(w: *std.Io.Writer, message: []const u8, path: []const u8) !v
 
 pub fn problemNeedsUsage(problem: Problem) bool {
     return switch (problem) {
-        .empty_arguments, .empty_argument, .unknown_option, .missing_value, .invalid_value, .creation_options_not_applicable, .format_not_applicable, .invalid_combination => true,
+        .empty_arguments, .empty_argument, .unknown_option, .missing_value, .invalid_value, .creation_options_not_applicable, .format_not_applicable, .backup_not_applicable, .invalid_combination => true,
         else => false,
     };
 }
@@ -653,7 +681,11 @@ pub fn printUsage(w: *std.Io.Writer) !void {
         \\      or software/source-version mismatches.
         \\  -y  Skip final confirmation
         \\  -v  Verify finished file hashes. Takes more time.
+        \\  --backup <folder>  Copy the directory to <folder> before applying a delta
         \\  -h, --help  Show usage
+        \\
+        \\Applying a delta without -a, -y, -v, -f or --backup shows these
+        \\options as a menu first.
         \\
         \\Creation choices:
         \\  --integration y|n
@@ -724,6 +756,8 @@ test "choice options reject invalid values and inapplicable operations" {
         .{ "zift --source-version \"\"", &.{ "zift", "--source-version", "" }, "Error: invalid value for --source-version: \n" },
         .{ "zift . --prefix n", &.{ "zift", ".", "--prefix", "n" }, "Error: creation options require source and target directories\n" },
         .{ "zift . . --method ziff --format 1", &.{ "zift", ".", ".", "--method", "ziff", "--format", "1" }, "Error: --format requires File Delta or HDiff\n" },
+        .{ "zift --backup", &.{ "zift", "--backup" }, "Error: missing value for --backup\n" },
+        .{ "zift . --backup out", &.{ "zift", ".", "--backup", "out" }, "Error: --backup requires a delta and directory\n" },
     };
     inline for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -803,4 +837,27 @@ test "creation choices preserve explicit values and positional ordering" {
         const parsed = try parse(allocator, std.testing.io, format_args, &environ);
         try std.testing.expectEqualDeep(case[1], parsed.ok.operation.make.choices.format.?);
     }
+}
+
+test "apply options come from flags, -a defaults, or the menu" {
+    const base: Parsed = .{ .operation = .{ .apply = .{ .delta = "u.ziff", .directory = "game" } } };
+    try std.testing.expect(applyOptionsFromFlags(base) == null);
+
+    var flagged = base;
+    flagged.verify_md5 = true;
+    const from_flags = applyOptionsFromFlags(flagged).?;
+    try std.testing.expect(from_flags.verify and !from_flags.force and from_flags.backup_dir == null);
+
+    var yes_only = base;
+    yes_only.assume_yes = true;
+    try std.testing.expect(!applyOptionsFromFlags(yes_only).?.verify);
+
+    var backup_only = base;
+    backup_only.backup = "D:\\Backup";
+    try std.testing.expectEqualStrings("D:\\Backup", applyOptionsFromFlags(backup_only).?.backup_dir.?);
+
+    var automatic = base;
+    automatic.automatic = true;
+    const from_defaults = applyOptionsFromFlags(automatic).?;
+    try std.testing.expect(from_defaults.verify and !from_defaults.force);
 }
