@@ -374,15 +374,22 @@ pub const Stream = struct {
     }
 
     pub fn next(self: *Stream) !?std.tar.Iterator.File {
-        const file = self.iter.next() catch |err| return self.decoder.actualError(err);
-        if (file == null) {
-            _ = self.decoder.reader.discardRemaining() catch |err| return self.decoder.actualError(err);
-            return null;
+        var file: ?std.tar.Iterator.File = undefined;
+        var path: []const u8 = undefined;
+        while (true) {
+            file = self.iter.next() catch |err| return self.decoder.actualError(err);
+            if (file == null) {
+                _ = self.decoder.reader.discardRemaining() catch |err| return self.decoder.actualError(err);
+                return null;
+            }
+            path = if (file.?.kind == .directory and std.mem.endsWith(u8, file.?.name, "/"))
+                file.?.name[0 .. file.?.name.len - 1]
+            else
+                file.?.name;
+            // `tar -C <folder> .` names everything `./<name>`, and the folder itself `.`.
+            while (std.mem.startsWith(u8, path, "./")) path = path[2..];
+            if (file.?.kind != .directory or !std.mem.eql(u8, path, ".")) break;
         }
-        const path = if (file.?.kind == .directory and std.mem.endsWith(u8, file.?.name, "/"))
-            file.?.name[0 .. file.?.name.len - 1]
-        else
-            file.?.name;
         try path_util.validate(path);
         var result = file.?;
         result.name = path;

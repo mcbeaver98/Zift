@@ -9,6 +9,7 @@ const clean = @import("../clean.zig");
 const delta = @import("../delta.zig");
 const cli = @import("../cli.zig");
 const ui = @import("../ui.zig");
+const reasons = @import("../reasons.zig");
 const integrations = @import("../integrations.zig");
 const interrupt = @import("../interrupt.zig");
 const hdiff = @import("../hdiff.zig");
@@ -2222,7 +2223,7 @@ fn reportApplyError(out: *std.Io.Writer, delta_path: []const u8, directory_path:
         },
         else => return err,
     }
-    ui.writeField(out, "Reason:", @errorName(err)) catch return err;
+    reasons.writeField(out, err) catch return err;
     return error.Reported;
 }
 
@@ -2267,7 +2268,7 @@ fn reportInspectionError(out: *std.Io.Writer, delta_path: []const u8, err: anyer
         },
         else => return err,
     }
-    ui.writeField(out, "Reason:", @errorName(err)) catch return err;
+    reasons.writeField(out, err) catch return err;
     return error.Reported;
 }
 
@@ -2369,7 +2370,9 @@ fn commitStage(
 
 fn rollbackStage(commit: *transaction.Commit, original_error: anyerror, out: *std.Io.Writer) anyerror {
     commit.rollback() catch |rollback_error| {
-        ui.writeField(out, "Original error:", @errorName(original_error)) catch return rollback_error;
+        out.writeAll("Original problem: ") catch return rollback_error;
+        reasons.writeInline(out, original_error) catch return rollback_error;
+        out.writeByte('\n') catch return rollback_error;
         return rollback_error;
     };
     return original_error;

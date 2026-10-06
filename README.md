@@ -39,7 +39,7 @@ Applying a delta without `-a`, `-y`, `-v`, `-f` or `--backup` shows the options 
       [x] 2  Verify   Check every file's hash after updating. Takes longer.
       [ ] 3  Force    Continue past version mismatches or low disk space. Can break the game.
 
-`-a` applies with the defaults shown (Verify on).
+`-a` applies with the defaults shown (Verify on). Scripts that answer through a pipe (for example `echo y | zift ...`) reach this menu too, so they should pass `-a` or `-y` instead.
 
 Creation choices:
 
@@ -59,6 +59,10 @@ Zift is also a Zig module named `zift` (`src/root.zig`):
 - `detectIdentity` and `readZiffInfo` tell you what's installed and what a `.ziff` updates between.
 - `applyDelta` and `clean` take a `Prompter`, so a front end decides how questions are asked. `TerminalPrompter` asks them like the Zift CLI does.
 - `apply_option_definitions` lists the pre-update options with their descriptions, for showing them in another interface.
+- `inspectArchive` and `extractArchive` unpack a whole `.zip` or `.tar.zst` into a new or empty folder, such as a full game client. A ZIP's size is checked against the free space first, and a stopped unpack removes what it unpacked.
+- `reasonText` and `writeReason` describe errors in plain words. An error with no wording yet gets a code to quote in a bug report.
+- `freeSpace`, `ConsoleEncoding`, `requestStop`, `clearStop` and `stopRequested` help a front end with disk space, console text and Ctrl+C.
+- `testing.writeZip` and `testing.writeZiff` make small archives and `.ziff` updates for a front end's own tests.
 
 ## Building
 

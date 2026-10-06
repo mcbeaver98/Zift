@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const interrupt = @import("interrupt.zig");
+const reasons = @import("reasons.zig");
 const Thread = std.Thread;
 const scan = @import("core/scan.zig");
 
@@ -137,7 +138,9 @@ pub fn complete(w: *std.Io.Writer, had_errors: bool) !void {
 
 pub fn fileError(w: *std.Io.Writer, action: []const u8, path: []const u8, err: anyerror) !void {
     try writeErrorPrefix(w);
-    try w.print(" {s}: {s} ({s})\n", .{ action, path, @errorName(err) });
+    try w.print(" {s}: {s}: ", .{ action, path });
+    try reasons.writeInline(w, err);
+    try w.writeByte('\n');
 }
 
 pub fn writeSuccessLabel(w: *std.Io.Writer, label: []const u8) !void {

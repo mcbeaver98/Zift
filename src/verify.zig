@@ -3,6 +3,7 @@ const std = @import("std");
 const fs = @import("core/fs.zig");
 
 const ui = @import("ui.zig");
+const reasons = @import("reasons.zig");
 const interrupt = @import("interrupt.zig");
 
 pub const Hash = struct {
@@ -46,7 +47,10 @@ pub fn printFailure(out: *std.Io.Writer, failure: Failure) !void {
             try out.print(" has the wrong size, expected {d}", .{failure.expected_size});
         },
         .hash_mismatch => try out.writeAll(" has the wrong MD5"),
-        .read_failed => |err| try out.print(" cannot be read ({s})", .{@errorName(err)}),
+        .read_failed => |err| {
+            try out.writeAll(" cannot be read: ");
+            try reasons.writeInline(out, err);
+        },
     }
     try out.writeByte('\n');
 }

@@ -11,6 +11,7 @@ const ziff = @import("format/ziff.zig");
 const integrations = @import("integrations.zig");
 const storage = @import("storage.zig");
 const ui = @import("ui.zig");
+const reasons = @import("reasons.zig");
 const prompter_mod = @import("prompter.zig");
 const Prompter = prompter_mod.Prompter;
 const apply_options = @import("apply_options.zig");
@@ -178,7 +179,11 @@ fn askBackupFolder(
     const source_real = try realPathAlloc(allocator, io, directory_path);
     const suggestion = try backup.suggestedPath(allocator, source_real, source_version);
     while (true) {
-        const raw = try prompter.text("Backup folder", suggestion);
+        const raw = switch (try prompter.choose("Backup folder", &.{ suggestion, "Another folder...", "Skip the backup" }, 0)) {
+            0 => suggestion,
+            1 => try prompter.text("Type or drag the backup folder here", null),
+            else => return null,
+        };
         if (try checkBackupFolder(allocator, io, directory_path, raw, out)) |dest| return dest;
         if (try askWhatNow(prompter) == .skip) return null;
     }
@@ -358,7 +363,7 @@ const ZiffConfirmation = struct {
             try ui.writeErrorPrefix(self.out);
             try self.out.writeAll(" backup stopped before it finished, so the backup folder is incomplete; the game folder has not been changed\n");
             try ui.writeField(self.out, "Backup folder:", dest);
-            try ui.writeField(self.out, "Reason:", @errorName(err));
+            try reasons.writeField(self.out, err);
             try self.out.writeAll("Delete the incomplete backup folder before backing up again.\n");
             return if (err == error.Interrupted) error.Interrupted else error.Reported;
         };
@@ -499,21 +504,21 @@ fn reportZiffApplyError(
     }
     ui.writeField(out, "File:", delta_path) catch return err;
     ui.writeField(out, "Directory:", directory_path) catch return err;
-    ui.writeField(out, "Reason:", @errorName(err)) catch return err;
+    reasons.writeField(out, err) catch return err;
     return error.Reported;
 }
 
-fn reportDeltaReadError(out: *std.Io.Writer, delta_path: []const u8, err: anyerror) anyerror {
+/// Explains in plain words why the delta file can't be read. Out of memory and Ctrl+C pass through.
+pub fn reportDeltaReadError(out: *std.Io.Writer, delta_path: []const u8, err: anyerror) anyerror {
     switch (err) {
-        error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.FileBusy, error.NotDir, error.IsDir, error.ContainerChangedDuringClassification => {
-            ui.writeErrorPrefix(out) catch return err;
-            out.writeAll(" cannot read delta file\n") catch return err;
-            ui.writeField(out, "File:", delta_path) catch return err;
-            ui.writeField(out, "Reason:", @errorName(err)) catch return err;
-            return error.Reported;
-        },
-        else => return err,
+        error.OutOfMemory, error.Interrupted, error.Canceled => return err,
+        else => {},
     }
+    ui.writeErrorPrefix(out) catch return err;
+    out.writeAll(" cannot read delta file\n") catch return err;
+    ui.writeField(out, "File:", delta_path) catch return err;
+    reasons.writeField(out, err) catch return err;
+    return error.Reported;
 }
 
 test "Ziff compatibility confirmation is bypassed by force and bound recovery" {
@@ -679,7 +684,7 @@ test "malformed recognized Ziff is rejected by the Ziff reader" {
         run(allocator, io, .{ .delta_path = delta_path, .directory_path = install_path, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output }),
     );
     try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "Ziff") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "UnsupportedContainerFlags") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "Reason: This file was made by a newer version of Zift.") != null);
 
     std.mem.writeInt(u16, malformed[4..6], ziff.schema + 1, .little);
     std.mem.writeInt(u16, malformed[6..8], 0, .little);
@@ -893,7 +898,7 @@ test "a backup folder that can't be created is refused in plain words, and the m
     try std.testing.expect(std.mem.indexOf(u8, flagged.written(), "cannot apply Ziff delta") == null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "install/target.bin", .{}));
 
-    var script: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .text = blocked }, .{ .choose = 0 }, .{ .text = paths.backup } } };
+    var script: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .choose = 1 }, .{ .text = blocked }, .{ .choose = 0 }, .{ .choose = 1 }, .{ .text = paths.backup } } };
     var asked: std.Io.Writer.Allocating = .init(allocator);
     defer asked.deinit();
     try run(allocator, io, .{ .delta_path = paths.delta, .directory_path = paths.install, .assume_yes = true, .prompter = script.prompter(), .out = &asked.writer });
@@ -989,7 +994,7 @@ test "not enough backup space offers another folder, skipping, or cancelling" {
     var cancelling = testConfirmation(allocator, io, &output.writer, &progress, &header, &cancel, paths.install, paths.backup, noFreeSpace);
     try std.testing.expectError(error.Aborted, ZiffConfirmation.callback(&cancelling, test_preview));
 
-    var move: prompter_mod.Scripted = .{ .answers = &.{ .{ .choose = 0 }, .{ .text = other } } };
+    var move: prompter_mod.Scripted = .{ .answers = &.{ .{ .choose = 0 }, .{ .choose = 1 }, .{ .text = other } } };
     var moving = testConfirmation(allocator, io, &output.writer, &progress, &header, &move, paths.install, paths.backup, noFreeSpace);
     try std.testing.expect(try ZiffConfirmation.callback(&moving, test_preview));
     try std.testing.expect(move.finished());
@@ -1141,18 +1146,58 @@ test "the backup folder question can skip the backup or cancel the update" {
     const blocked = try std.fs.path.join(allocator, &.{ paths.root, "blocker", "backup" });
     defer allocator.free(blocked);
 
-    var cancel: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .text = blocked }, .{ .choose = 2 } } };
+    var cancel: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .choose = 1 }, .{ .text = blocked }, .{ .choose = 2 } } };
     var cancelled: std.Io.Writer.Allocating = .init(allocator);
     defer cancelled.deinit();
     try std.testing.expectError(error.Aborted, run(allocator, io, .{ .delta_path = paths.delta, .directory_path = paths.install, .assume_yes = true, .prompter = cancel.prompter(), .out = &cancelled.writer }));
     try std.testing.expect(cancel.finished());
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "install/target.bin", .{}));
 
-    var skip: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .text = blocked }, .{ .choose = 1 } } };
+    var skip: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .choose = 1 }, .{ .text = blocked }, .{ .choose = 1 } } };
     var skipped: std.Io.Writer.Allocating = .init(allocator);
     defer skipped.deinit();
     try run(allocator, io, .{ .delta_path = paths.delta, .directory_path = paths.install, .assume_yes = true, .prompter = skip.prompter(), .out = &skipped.writer });
     try std.testing.expect(skip.finished());
     try std.testing.expect(std.mem.indexOf(u8, skipped.written(), "    Backup:") == null);
     _ = try tmp.dir.statFile(io, "install/target.bin", .{});
+}
+
+test "the first Backup folder question can skip the backup" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "install", .default_dir);
+    try writeTestZiff(allocator, io, tmp.dir);
+    const paths = try TestPaths.init(allocator, &tmp);
+    defer paths.deinit(allocator);
+
+    var script: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .choose = 2 } } };
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try run(allocator, io, .{ .delta_path = paths.delta, .directory_path = paths.install, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
+    try std.testing.expect(script.finished());
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "    Backup:") == null);
+    _ = try tmp.dir.statFile(io, "install/target.bin", .{});
+}
+
+test "the first Backup folder question can use the suggested folder" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "install", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "install/old.txt", .data = "before" });
+    try writeTestZiff(allocator, io, tmp.dir);
+    const paths = try TestPaths.init(allocator, &tmp);
+    defer paths.deinit(allocator);
+
+    var script: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .choose = 0 } } };
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try run(allocator, io, .{ .delta_path = paths.delta, .directory_path = paths.install, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
+    try std.testing.expect(script.finished());
+    const copied = try tmp.dir.readFileAlloc(io, "install (source backup)/old.txt", allocator, .limited(64));
+    defer allocator.free(copied);
+    try std.testing.expectEqualStrings("before", copied);
 }

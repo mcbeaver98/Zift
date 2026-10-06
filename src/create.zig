@@ -4,6 +4,7 @@ const std = @import("std");
 const ArchiveFormat = @import("archive.zig").Format;
 const cli = @import("cli.zig");
 const ui = @import("ui.zig");
+const reasons = @import("reasons.zig");
 const delta = @import("delta.zig");
 const integrations = @import("integrations.zig");
 const file_delta = @import("create/file.zig");
@@ -868,7 +869,7 @@ fn reportCreateError(out: *std.Io.Writer, source: []const u8, target: []const u8
         },
         else => return err,
     }
-    ui.writeField(out, "Reason:", @errorName(err)) catch return err;
+    reasons.writeField(out, err) catch return err;
     return error.Reported;
 }
 
@@ -900,7 +901,7 @@ fn reportScanError(out: *std.Io.Writer, side: []const u8, directory: []const u8,
         },
         else => return err,
     }
-    ui.writeField(out, "Reason:", @errorName(err)) catch return err;
+    reasons.writeField(out, err) catch return err;
     return error.Reported;
 }
 
@@ -914,7 +915,7 @@ fn reportCompareError(out: *std.Io.Writer, source: []const u8, target: []const u
         },
         else => return err,
     }
-    ui.writeField(out, "Reason:", @errorName(err)) catch return err;
+    reasons.writeField(out, err) catch return err;
     return error.Reported;
 }
 

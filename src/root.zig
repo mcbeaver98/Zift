@@ -7,9 +7,12 @@ const apply_options = @import("apply_options.zig");
 const clean_mod = @import("clean.zig");
 const cli = @import("cli.zig");
 const classify = @import("format/detect.zig");
+const extract_mod = @import("extract.zig");
 const integrations = @import("integrations.zig");
 const interrupt = @import("interrupt.zig");
 const prompter = @import("prompter.zig");
+const reasons = @import("reasons.zig");
+const storage = @import("storage.zig");
 const ui = @import("ui.zig");
 const ziff = @import("format/ziff.zig");
 const ziff_file = @import("format/ziff_file.zig");
@@ -24,12 +27,23 @@ pub const apply_option_definitions = apply_options.definitions;
 pub const Software = integrations.Software;
 pub const Identity = integrations.Identity;
 
+/// Plain words for an error, or null when it has no wording yet.
+pub const reasonText = reasons.text;
+/// Writes `Reason: <plain words>`, plus a code for bug reports when the error has no wording yet.
+pub const writeReason = reasons.writeField;
+
 /// Makes Ctrl+C stop Zift's work. A front end with its own Ctrl+C handler calls `requestStop` instead.
 pub const installInterruptHandler = interrupt.install;
 /// Stops the running backup or update at the next safe point, with `error.Interrupted`.
 pub const requestStop = interrupt.request;
 /// Clears a stop request before starting the next operation.
 pub const clearStop = interrupt.reset;
+/// Whether Ctrl+C was pressed (or `requestStop` called) since the last `clearStop`.
+pub const stopRequested = interrupt.requested;
+
+/// Switches the Windows console to UTF-8 output, so paths with any letters show correctly.
+/// `deinit` puts the previous setting back.
+pub const ConsoleEncoding = @import("console.zig").OutputEncoding;
 
 /// Lets Zift draw colors and live progress on `writer`, which writes to `file`.
 pub fn initConsole(io: std.Io, file: std.Io.File, writer: *std.Io.Writer, no_color: bool) void {
@@ -80,10 +94,30 @@ pub fn readZiffInfo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) 
 /// the terminal, so they're refused here.
 pub fn applyDelta(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest) !void {
     const parent = std.fs.path.dirname(request.delta_path) orelse ".";
-    var dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+    var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err|
+        return apply.reportDeltaReadError(request.out, request.delta_path, err);
     defer dir.close(io);
-    if (try classify.classify(io, dir, std.fs.path.basename(request.delta_path)) != .ziff) return error.OnlyZiffSupported;
+    const kind = classify.classify(io, dir, std.fs.path.basename(request.delta_path)) catch |err|
+        return apply.reportDeltaReadError(request.out, request.delta_path, err);
+    if (kind != .ziff) return error.OnlyZiffSupported;
     return apply.run(allocator, io, request);
+}
+
+pub const ArchiveKind = extract_mod.Kind;
+pub const ArchiveInfo = extract_mod.Info;
+pub const ExtractRequest = extract_mod.Request;
+
+/// Whether `path` is a `.zip` or `.tar.zst`, and (ZIP only) its size once unpacked.
+pub const inspectArchive = extract_mod.inspect;
+
+/// Unpacks a whole `.zip` or `.tar.zst` into a new or empty folder, such as a full game
+/// client. A ZIP's size is checked against the free space first. Problems are explained
+/// on `request.out` (`error.Reported`); if unpacking stops part-way, what it unpacked is removed.
+pub const extractArchive = extract_mod.extract;
+
+/// Free space on the drive holding the folder `path`, or null when Windows can't tell.
+pub fn freeSpace(io: std.Io, path: []const u8) anyerror!?u64 {
+    return storage.available(io, path);
 }
 
 pub const CleanRequest = struct {
@@ -98,6 +132,97 @@ pub const CleanRequest = struct {
 /// Removes files the installed software doesn't list, then checks (or with `verify`, hashes) the rest.
 pub fn clean(allocator: std.mem.Allocator, io: std.Io, request: CleanRequest) !void {
     return clean_mod.run(allocator, io, request.directory, request.complete, request.assume_yes, request.verify, request.prompter, request.out);
+}
+
+/// Helpers for programs that test their own use of Zift.
+pub const testing = struct {
+    pub const File = struct { path: []const u8, data: []const u8 };
+
+    /// Writes a ZIP holding `files` at `path`.
+    pub fn writeZip(allocator: std.mem.Allocator, io: std.Io, path: []const u8, files: []const File) !void {
+        var builder = try @import("archive/zip.zig").Builder.init(allocator, io, std.fs.path.dirname(path) orelse ".", path, .deflate);
+        defer builder.deinit();
+        for (files) |file| try builder.add(.{ .path = file.path, .size = file.data.len, .data = .{ .bytes = file.data } }, null);
+        try builder.finish();
+    }
+
+    pub const Ziff = struct {
+        software: Software = .zzz,
+        source_version: []const u8,
+        target_version: []const u8,
+        /// What the update writes, sorted by path. Other files are left as they are.
+        files: []const File,
+    };
+
+    /// Writes a complete `.ziff` at `path` that writes `update.files` into the folder it's applied to.
+    pub fn writeZiff(allocator: std.mem.Allocator, io: std.Io, path: []const u8, update: Ziff) !void {
+        const ids = @import("core/ids.zig");
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const files = try scratch.alloc(ziff.FileEntry, update.files.len);
+        const ops = try scratch.alloc(ziff.Op, update.files.len);
+        const units = try scratch.alloc(ziff.Unit, update.files.len);
+        var target_bytes: u64 = 0;
+        for (update.files, files, ops, units, 0..) |file, *entry, *op, *unit, index| {
+            entry.* = .{ .path = file.path, .size = file.data.len, .digest = ids.Digest.of(file.data) };
+            op.* = .{ .kind = .full, .target = @intCast(index), .arg = @intCast(index) };
+            unit.* = .{ .kind = .raw, .payload_offset = 0, .payload_len = file.data.len, .target = @intCast(index), .source_first = 0, .source_count = 0 };
+            target_bytes += file.data.len;
+        }
+        var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+        defer dir.close(io);
+        const name = std.fs.path.basename(path);
+        var offset = try ziff_file.begin(scratch, io, dir, name, .{
+            .software_id = integrations.integrationId(update.software),
+            .source_identity = update.source_version,
+            .target_identity = update.target_version,
+            .source_fingerprint = ziff.logicalFingerprint(&[_]ziff.FileEntry{}),
+            .target_fingerprint = ziff.logicalFingerprint(files),
+            .target_bytes = target_bytes,
+            .unit_count = @intCast(update.files.len),
+        });
+        var output = try dir.openFile(io, name, .{ .mode = .read_write, .allow_directory = false });
+        for (update.files, units) |file, *unit| {
+            unit.payload_offset = offset;
+            try output.writePositionalAll(io, file.data, offset);
+            offset += file.data.len;
+        }
+        output.close(io);
+        try ziff_file.finish(scratch, io, dir, name, .{ .files = files, .ops = ops, .units = units, .sources = &.{}, .removed = &.{} });
+    }
+};
+
+test "the testing helpers make a ZIP and a .ziff that update a fake client's version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const zip_path = try std.fs.path.join(allocator, &.{ root, "client.zip" });
+    try testing.writeZip(allocator, io, zip_path, &.{
+        .{ .path = "ZenlessZoneZeroBeta.exe", .data = "exe" },
+        .{ .path = "ZenlessZoneZeroBeta_Data/resources.assets", .data = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.3\"}" },
+    });
+    const game = try std.fs.path.join(allocator, &.{ root, "game" });
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try extractArchive(allocator, io, .{ .archive_path = zip_path, .destination = game, .out = &output.writer });
+    try std.testing.expectEqualStrings("CNBetaWin3.3.3", (try detectIdentity(allocator, io, game)).?.version);
+
+    const ziff_path = try std.fs.path.join(allocator, &.{ root, "update.ziff" });
+    try testing.writeZiff(allocator, io, ziff_path, .{
+        .source_version = "CNBetaWin3.3.3",
+        .target_version = "CNBetaWin3.3.4",
+        .files = &.{.{ .path = "ZenlessZoneZeroBeta_Data/resources.assets", .data = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.4\"}" }},
+    });
+    const info = try readZiffInfo(allocator, io, ziff_path);
+    try std.testing.expectEqualStrings("CNBetaWin3.3.4", info.target_version);
+    var script: ScriptedPrompter = .{ .answers = &.{} };
+    try applyDelta(allocator, io, .{ .delta_path = ziff_path, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
+    try std.testing.expectEqualStrings("CNBetaWin3.3.4", (try detectIdentity(allocator, io, game)).?.version);
+    _ = try std.Io.Dir.cwd().statFile(io, try std.fs.path.join(allocator, &.{ game, "ZenlessZoneZeroBeta.exe" }), .{});
 }
 
 test "every public library function compiles" {
@@ -172,6 +297,32 @@ test "library callers can stop a backup with requestStop" {
         .out = &output.writer,
     }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/target.bin", .{}));
+}
+
+test "applyDelta explains a missing update file in plain words" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "game", .default_dir);
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+
+    var script: ScriptedPrompter = .{ .answers = &.{} };
+    for ([_][]const u8{ "missing.ziff", "no-such-folder/missing.ziff" }) |name| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        try std.testing.expectError(error.Reported, applyDelta(allocator, io, .{
+            .delta_path = try std.fs.path.join(allocator, &.{ root, name }),
+            .directory_path = try std.fs.path.join(allocator, &.{ root, "game" }),
+            .options = .{},
+            .assume_yes = true,
+            .prompter = script.prompter(),
+            .out = &output.writer,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "Reason: A file or folder it needs is missing.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "FileNotFound") == null);
+    }
 }
 
 test "readZiffInfo and applyDelta refuse files that aren't Ziff deltas" {
