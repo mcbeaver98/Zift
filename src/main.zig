@@ -173,4 +173,5 @@ test {
     _ = @import("apply/inplace_plan.zig");
     _ = @import("prompter.zig");
     _ = @import("apply_options.zig");
+    _ = @import("backup.zig");
 }
