@@ -171,4 +171,5 @@ test {
     _ = @import("core/ranges.zig");
     _ = @import("apply/inplace.zig");
     _ = @import("apply/inplace_plan.zig");
+    _ = @import("prompter.zig");
 }
