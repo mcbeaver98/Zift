@@ -72,6 +72,8 @@ pub fn main(init: std.process.Init) !u8 {
     interrupt.install() catch |err| return operationError(stdout, stderr, err);
 
     profile.configure(init.environ_map);
+    var terminal: cli.TerminalPrompter = .{ .allocator = arena, .io = init.io, .out = stdout };
+    const prompter = terminal.prompter();
 
     const parsed_result = cli.parse(arena, init.io, init.minimal.args, init.environ_map) catch |err| {
         try unexpectedError(stderr, err);
@@ -97,11 +99,18 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     switch (parsed.operation) {
-        .clean => |op| clean.run(arena, init.io, op.directory, op.complete, parsed.assume_yes, parsed.verify_md5, stdout) catch |err|
+        .clean => |op| clean.run(arena, init.io, op.directory, op.complete, parsed.assume_yes, parsed.verify_md5, prompter, stdout) catch |err|
             return operationError(stdout, stderr, err),
         .make => |op| create.run(arena, init.io, op.source, op.target, op.out, op.choices, parsed.assume_yes, parsed.automatic, parsed.minimum_memory, parsed.force, stdout) catch |err|
             return operationError(stdout, stderr, err),
-        .apply => |op| apply.run(arena, init.io, op.delta, op.directory, parsed.assume_yes, parsed.verify_md5, parsed.force, stdout) catch |err|
+        .apply => |op| apply.run(arena, init.io, .{
+            .delta_path = op.delta,
+            .directory_path = op.directory,
+            .options = cli.applyOptionsFromFlags(parsed),
+            .assume_yes = parsed.assume_yes,
+            .prompter = prompter,
+            .out = stdout,
+        }) catch |err|
             return operationError(stdout, stderr, err),
     }
 
