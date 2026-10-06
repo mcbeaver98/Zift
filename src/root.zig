@@ -100,6 +100,11 @@ pub fn clean(allocator: std.mem.Allocator, io: std.Io, request: CleanRequest) !v
     return clean_mod.run(allocator, io, request.directory, request.complete, request.assume_yes, request.verify, request.prompter, request.out);
 }
 
+test "every public library function compiles" {
+    // Functions no other test calls are only type-checked when referenced.
+    std.testing.refAllDecls(@This());
+}
+
 /// The same complete one-file Ziff the apply tests use, with ZZZ versions in its header.
 fn writeZzzZiff(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
     const ids = @import("core/ids.zig");
