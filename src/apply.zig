@@ -11,6 +11,7 @@ const ziff = @import("format/ziff.zig");
 const integrations = @import("integrations.zig");
 const storage = @import("storage.zig");
 const ui = @import("ui.zig");
+const reasons = @import("reasons.zig");
 const prompter_mod = @import("prompter.zig");
 const Prompter = prompter_mod.Prompter;
 const apply_options = @import("apply_options.zig");
@@ -358,7 +359,7 @@ const ZiffConfirmation = struct {
             try ui.writeErrorPrefix(self.out);
             try self.out.writeAll(" backup stopped before it finished, so the backup folder is incomplete; the game folder has not been changed\n");
             try ui.writeField(self.out, "Backup folder:", dest);
-            try ui.writeField(self.out, "Reason:", @errorName(err));
+            try reasons.writeField(self.out, err);
             try self.out.writeAll("Delete the incomplete backup folder before backing up again.\n");
             return if (err == error.Interrupted) error.Interrupted else error.Reported;
         };
@@ -499,21 +500,21 @@ fn reportZiffApplyError(
     }
     ui.writeField(out, "File:", delta_path) catch return err;
     ui.writeField(out, "Directory:", directory_path) catch return err;
-    ui.writeField(out, "Reason:", @errorName(err)) catch return err;
+    reasons.writeField(out, err) catch return err;
     return error.Reported;
 }
 
-fn reportDeltaReadError(out: *std.Io.Writer, delta_path: []const u8, err: anyerror) anyerror {
+/// Explains in plain words why the delta file can't be read. Out of memory and Ctrl+C pass through.
+pub fn reportDeltaReadError(out: *std.Io.Writer, delta_path: []const u8, err: anyerror) anyerror {
     switch (err) {
-        error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.FileBusy, error.NotDir, error.IsDir, error.ContainerChangedDuringClassification => {
-            ui.writeErrorPrefix(out) catch return err;
-            out.writeAll(" cannot read delta file\n") catch return err;
-            ui.writeField(out, "File:", delta_path) catch return err;
-            ui.writeField(out, "Reason:", @errorName(err)) catch return err;
-            return error.Reported;
-        },
-        else => return err,
+        error.OutOfMemory, error.Interrupted, error.Canceled => return err,
+        else => {},
     }
+    ui.writeErrorPrefix(out) catch return err;
+    out.writeAll(" cannot read delta file\n") catch return err;
+    ui.writeField(out, "File:", delta_path) catch return err;
+    reasons.writeField(out, err) catch return err;
+    return error.Reported;
 }
 
 test "Ziff compatibility confirmation is bypassed by force and bound recovery" {
@@ -679,7 +680,7 @@ test "malformed recognized Ziff is rejected by the Ziff reader" {
         run(allocator, io, .{ .delta_path = delta_path, .directory_path = install_path, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output }),
     );
     try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "Ziff") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "UnsupportedContainerFlags") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "Reason: This file was made by a newer version of Zift.") != null);
 
     std.mem.writeInt(u16, malformed[4..6], ziff.schema + 1, .little);
     std.mem.writeInt(u16, malformed[6..8], 0, .little);

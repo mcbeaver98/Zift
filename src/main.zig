@@ -6,12 +6,15 @@ const clean = @import("clean.zig");
 const interrupt = @import("interrupt.zig");
 const profile = @import("profile.zig");
 const ui = @import("ui.zig");
+const reasons = @import("reasons.zig");
 const create = @import("create.zig");
 const apply = @import("apply.zig");
 
 fn unexpectedError(w: *std.Io.Writer, err: anyerror) !void {
     try ui.writeErrorPrefix(w);
-    try w.print(" {s}\n", .{@errorName(err)});
+    try w.writeByte(' ');
+    try reasons.writeInline(w, err);
+    try w.writeByte('\n');
 }
 
 fn operationError(stdout: *std.Io.Writer, stderr: *std.Io.Writer, err: anyerror) !u8 {
@@ -46,7 +49,7 @@ test "operation failures do not claim completion" {
         else
             "", stdout.written());
         try std.testing.expectEqualStrings(if (err == error.ProcessFdQuotaExceeded)
-            "Error: ProcessFdQuotaExceeded\n"
+            "Error: Too many files are open. Close other programs and try again.\n"
         else
             "", stderr.written());
     }
@@ -184,4 +187,5 @@ test {
     _ = @import("apply_options.zig");
     _ = @import("backup.zig");
     _ = @import("root.zig");
+    _ = @import("reasons.zig");
 }

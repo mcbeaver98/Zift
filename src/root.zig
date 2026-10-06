@@ -10,6 +10,7 @@ const classify = @import("format/detect.zig");
 const integrations = @import("integrations.zig");
 const interrupt = @import("interrupt.zig");
 const prompter = @import("prompter.zig");
+const reasons = @import("reasons.zig");
 const ui = @import("ui.zig");
 const ziff = @import("format/ziff.zig");
 const ziff_file = @import("format/ziff_file.zig");
@@ -23,6 +24,11 @@ pub const ApplyRequest = apply.Request;
 pub const apply_option_definitions = apply_options.definitions;
 pub const Software = integrations.Software;
 pub const Identity = integrations.Identity;
+
+/// Plain words for an error, or null when it has no wording yet.
+pub const reasonText = reasons.text;
+/// Writes `Reason: <plain words>`, plus a code for bug reports when the error has no wording yet.
+pub const writeReason = reasons.writeField;
 
 /// Makes Ctrl+C stop Zift's work. A front end with its own Ctrl+C handler calls `requestStop` instead.
 pub const installInterruptHandler = interrupt.install;
@@ -80,9 +86,12 @@ pub fn readZiffInfo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) 
 /// the terminal, so they're refused here.
 pub fn applyDelta(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest) !void {
     const parent = std.fs.path.dirname(request.delta_path) orelse ".";
-    var dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+    var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err|
+        return apply.reportDeltaReadError(request.out, request.delta_path, err);
     defer dir.close(io);
-    if (try classify.classify(io, dir, std.fs.path.basename(request.delta_path)) != .ziff) return error.OnlyZiffSupported;
+    const kind = classify.classify(io, dir, std.fs.path.basename(request.delta_path)) catch |err|
+        return apply.reportDeltaReadError(request.out, request.delta_path, err);
+    if (kind != .ziff) return error.OnlyZiffSupported;
     return apply.run(allocator, io, request);
 }
 
@@ -172,6 +181,32 @@ test "library callers can stop a backup with requestStop" {
         .out = &output.writer,
     }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/target.bin", .{}));
+}
+
+test "applyDelta explains a missing update file in plain words" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "game", .default_dir);
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+
+    var script: ScriptedPrompter = .{ .answers = &.{} };
+    for ([_][]const u8{ "missing.ziff", "no-such-folder/missing.ziff" }) |name| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        try std.testing.expectError(error.Reported, applyDelta(allocator, io, .{
+            .delta_path = try std.fs.path.join(allocator, &.{ root, name }),
+            .directory_path = try std.fs.path.join(allocator, &.{ root, "game" }),
+            .options = .{},
+            .assume_yes = true,
+            .prompter = script.prompter(),
+            .out = &output.writer,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "Reason: A file or folder it needs is missing.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "FileNotFound") == null);
+    }
 }
 
 test "readZiffInfo and applyDelta refuse files that aren't Ziff deltas" {
