@@ -8,6 +8,7 @@ const clean_mod = @import("clean.zig");
 const cli = @import("cli.zig");
 const classify = @import("format/detect.zig");
 const integrations = @import("integrations.zig");
+const interrupt = @import("interrupt.zig");
 const prompter = @import("prompter.zig");
 const ui = @import("ui.zig");
 const ziff = @import("format/ziff.zig");
@@ -22,6 +23,13 @@ pub const ApplyRequest = apply.Request;
 pub const apply_option_definitions = apply_options.definitions;
 pub const Software = integrations.Software;
 pub const Identity = integrations.Identity;
+
+/// Makes Ctrl+C stop Zift's work. A front end with its own Ctrl+C handler calls `requestStop` instead.
+pub const installInterruptHandler = interrupt.install;
+/// Stops the running backup or update at the next safe point, with `error.Interrupted`.
+pub const requestStop = interrupt.request;
+/// Clears a stop request before starting the next operation.
+pub const clearStop = interrupt.reset;
 
 /// Lets Zift draw colors and live progress on `writer`, which writes to `file`.
 pub fn initConsole(io: std.Io, file: std.Io.File, writer: *std.Io.Writer, no_color: bool) void {
@@ -92,15 +100,9 @@ pub fn clean(allocator: std.mem.Allocator, io: std.Io, request: CleanRequest) !v
     return clean_mod.run(allocator, io, request.directory, request.complete, request.assume_yes, request.verify, request.prompter, request.out);
 }
 
-test "readZiffInfo reports software, versions and sizes from the header" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+/// The same complete one-file Ziff the apply tests use, with ZZZ versions in its header.
+fn writeZzzZiff(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
     const ids = @import("core/ids.zig");
-    // The same complete one-file Ziff the apply tests use, with ZZZ versions in its header.
     const bytes = "Ziff";
     var files = [_]ziff.FileEntry{.{ .path = "target.bin", .size = bytes.len, .digest = ids.Digest.of(bytes) }};
     var ops = [_]ziff.Op{.{ .kind = .full, .target = 0, .arg = 0 }};
@@ -114,12 +116,22 @@ test "readZiffInfo reports software, versions and sizes from the header" {
         .target_bytes = bytes.len,
         .unit_count = 1,
     };
-    const payload_start = try ziff_file.begin(allocator, io, tmp.dir, "update.ziff", header);
+    const payload_start = try ziff_file.begin(allocator, io, dir, "update.ziff", header);
     units[0].payload_offset = payload_start;
-    var delta_file = try tmp.dir.openFile(io, "update.ziff", .{ .mode = .read_write, .allow_directory = false });
+    var delta_file = try dir.openFile(io, "update.ziff", .{ .mode = .read_write, .allow_directory = false });
     try delta_file.writePositionalAll(io, bytes, payload_start);
     delta_file.close(io);
-    try ziff_file.finish(allocator, io, tmp.dir, "update.ziff", .{ .files = &files, .ops = &ops, .units = &units, .sources = &.{}, .removed = &.{} });
+    try ziff_file.finish(allocator, io, dir, "update.ziff", .{ .files = &files, .ops = &ops, .units = &units, .sources = &.{}, .removed = &.{} });
+}
+
+test "readZiffInfo reports software, versions and sizes from the header" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeZzzZiff(allocator, io, tmp.dir);
     const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "update.ziff" });
 
     const info = try readZiffInfo(allocator, io, path);
@@ -127,7 +139,34 @@ test "readZiffInfo reports software, versions and sizes from the header" {
     try std.testing.expectEqualStrings("CNBetaWin3.3.3", info.source_version);
     try std.testing.expectEqualStrings("CNBetaWin3.3.4", info.target_version);
     try std.testing.expectEqual(@as(u64, 0), info.source_bytes);
-    try std.testing.expectEqual(@as(u64, bytes.len), info.target_bytes);
+    try std.testing.expectEqual(@as(u64, "Ziff".len), info.target_bytes);
+}
+
+test "library callers can stop a backup with requestStop" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeZzzZiff(allocator, io, tmp.dir);
+    try tmp.dir.createDir(io, "game", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/old.txt", .data = "before" });
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+
+    var script: ScriptedPrompter = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    requestStop();
+    defer clearStop();
+    try std.testing.expectError(error.Interrupted, applyDelta(allocator, io, .{
+        .delta_path = try std.fs.path.join(allocator, &.{ root, "update.ziff" }),
+        .directory_path = try std.fs.path.join(allocator, &.{ root, "game" }),
+        .options = .{ .backup_dir = try std.fs.path.join(allocator, &.{ root, "backup" }), .force = true },
+        .assume_yes = true,
+        .prompter = script.prompter(),
+        .out = &output.writer,
+    }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/target.bin", .{}));
 }
 
 test "readZiffInfo and applyDelta refuse files that aren't Ziff deltas" {
