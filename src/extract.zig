@@ -350,6 +350,33 @@ test "a tar.zst unpacks the same way" {
     try expectFile(io, out, "Data/b.bin", "bravo");
 }
 
+test "a tar.zst made with tar -C <folder> . unpacks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try TestPaths.init(allocator, &tmp, "dot.tar.zst");
+    // GNU tar and Windows' tar name everything `./<name>`, and the folder itself `./`.
+    var tar_bytes: std.Io.Writer.Allocating = .init(allocator);
+    var tar_writer: std.tar.Writer = .{ .underlying_writer = &tar_bytes.writer };
+    try tar_writer.writeDir("./", .{});
+    try tar_writer.writeFileBytes("./ZenlessZoneZeroBeta.exe", "exe", .{});
+    try tar_writer.writeDir("./Data/", .{});
+    try tar_writer.writeFileBytes("./Data/b.bin", "bravo", .{});
+    try tar_writer.finishPedantically();
+    const compressed = try @import("compression/frame.zig").compressAlloc(allocator, tar_bytes.written(), 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dot.tar.zst", .data = compressed });
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try extract(allocator, io, .{ .archive_path = paths.archive, .destination = paths.out, .out = &output.writer, .free_space = plentyOfSpace });
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+    try expectFile(io, out, "ZenlessZoneZeroBeta.exe", "exe");
+    try expectFile(io, out, "Data/b.bin", "bravo");
+}
+
 test "names Windows reads as outside the folder are refused" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
