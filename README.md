@@ -28,8 +28,18 @@ Currently supported integrations: Zenless Zone Zero, Genshin Impact, Arknights: 
 - `-m` Reduce matching memory. Creation may take longer.
 - `-y` Skip the final confirmation.
 - `-v` Verify finished file hashes. Takes more time.
+- `--backup <folder>` Copy the directory to `<folder>` before applying a delta. The folder must be new or empty, outside the directory, and on a drive with enough space.
 - `-f` Force even if issues arise, such as source/target issues, low disk space, or software/source-version mismatches.
 - `-h`, `--help` Show usage.
+
+Applying a delta without `-a`, `-y`, `-v`, `-f` or `--backup` shows the options as a menu first:
+
+    Update CNBetaWin3.3.3 -> CNBetaWin3.3.4
+      [ ] 1  Back up  Copy the whole game folder to a folder you choose before updating.
+      [x] 2  Verify   Check every file's hash after updating. Takes longer.
+      [ ] 3  Force    Continue past version mismatches or low disk space. Can break the game.
+
+`-a` applies with the defaults shown (Verify on).
 
 Creation choices:
 
@@ -41,6 +51,14 @@ Creation choices:
 - `--correct-target-manifest y|n` Correct reported target entries in the delta.
 
 Ctrl+C cancels active work. Interrupted Ziff applies resume on the next run.
+
+## Library
+
+Zift is also a Zig module named `zift` (`src/root.zig`):
+
+- `detectIdentity` and `readZiffInfo` tell you what's installed and what a `.ziff` updates between.
+- `applyDelta` and `clean` take a `Prompter`, so a front end decides how questions are asked. `TerminalPrompter` asks them like the Zift CLI does.
+- `apply_option_definitions` lists the pre-update options with their descriptions, for showing them in another interface.
 
 ## Building
 

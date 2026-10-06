@@ -16,6 +16,14 @@ pub fn build(b: *std.Build) void {
     });
     addDependencies(root_module);
 
+    const library = b.addModule("zift", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addDependencies(library);
+
     const exe = b.addExecutable(.{
         .name = "zift",
         .root_module = root_module,

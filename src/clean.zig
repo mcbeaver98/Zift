@@ -8,6 +8,7 @@ const clean_policy = @import("clean_policy.zig");
 const ui = @import("ui.zig");
 const integrations = @import("integrations.zig");
 const verify = @import("verify.zig");
+const prompter_mod = @import("prompter.zig");
 
 pub const Extra = struct {
     path: []const u8,
@@ -80,6 +81,7 @@ pub fn run(
     complete: bool,
     assume_yes: bool,
     verify_md5: bool,
+    prompter: prompter_mod.Prompter,
     out: *std.Io.Writer,
 ) !void {
     const detected = (integrations.detect(io, directory) catch |err| return reportCleanAccessError(out, directory, err)) orelse {
@@ -154,7 +156,7 @@ pub fn run(
         return;
     }
 
-    if (!try cli.confirm(allocator, io, out, assume_yes)) return error.Aborted;
+    if (!try prompter_mod.confirm(prompter, out, assume_yes)) return error.Aborted;
     try out.flush();
 
     var had_errors = false;
@@ -817,7 +819,8 @@ test "complete clean without an authoritative manifest is report only" {
 
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try run(allocator, io, root, true, true, true, &output.writer);
+    var script: @import("prompter.zig").Scripted = .{ .answers = &.{} };
+    try run(allocator, io, root, true, true, true, script.prompter(), &output.writer);
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "Hashes are unavailable"));
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "Hashes are unavailable").? < std.mem.indexOf(u8, output.written(), "Scanning").?);
