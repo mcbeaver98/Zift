@@ -9,6 +9,9 @@ const interrupt = @import("interrupt.zig");
 const console = @import("console.zig");
 const zstd_c = @import("compression/zstd_c.zig");
 const apply_options = @import("apply_options.zig");
+const prompter_mod = @import("prompter.zig");
+const Prompter = prompter_mod.Prompter;
+const ToggleItem = prompter_mod.ToggleItem;
 
 pub const MethodChoice = union(Method) {
     ziff,
@@ -542,6 +545,122 @@ fn finishPromptLine(io: std.Io, out: *std.Io.Writer) !void {
     if (!(stdin_file.isTty(io) catch false)) try out.writeByte('\n');
 }
 
+pub fn writeToggleMenu(w: *std.Io.Writer, title: []const u8, items: []const ToggleItem) !void {
+    try ui.writeHeading(w, title);
+    try w.writeByte('\n');
+    var label_width: usize = 0;
+    for (items) |item| label_width = @max(label_width, item.label.len);
+    for (items, 1..) |item, number| {
+        try w.print("  [{s}] {d}  ", .{ if (item.checked) "x" else " ", number });
+        try w.writeAll(item.label);
+        try w.splatByteAll(' ', label_width - item.label.len + 2);
+        try w.writeAll(item.description);
+        try w.writeByte('\n');
+    }
+}
+
+pub const ToggleInput = enum { done, toggled, invalid };
+
+pub fn applyToggleInput(items: []ToggleItem, input: []const u8) ToggleInput {
+    const trimmed = std.mem.trim(u8, input, " \t\r");
+    if (trimmed.len == 0) return .done;
+    const number = std.fmt.parseInt(usize, trimmed, 10) catch return .invalid;
+    if (number == 0 or number > items.len) return .invalid;
+    items[number - 1].checked = !items[number - 1].checked;
+    return .toggled;
+}
+
+pub fn parseChoiceInput(input: []const u8, count: usize, default: usize) ?usize {
+    const trimmed = std.mem.trim(u8, input, " \t\r");
+    if (trimmed.len == 0) return default;
+    const number = std.fmt.parseInt(usize, trimmed, 10) catch return null;
+    if (number == 0 or number > count) return null;
+    return number - 1;
+}
+
+/// Asks Zift's questions on the terminal, the same way the rest of the CLI does.
+pub const TerminalPrompter = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out: *std.Io.Writer,
+
+    pub fn prompter(self: *TerminalPrompter) Prompter {
+        return .{ .context = self, .vtable = &vtable };
+    }
+
+    const vtable: Prompter.VTable = .{ .yesNo = yesNo, .choose = choose, .text = text, .toggles = toggles };
+
+    fn from(context: ?*anyopaque) *TerminalPrompter {
+        return @ptrCast(@alignCast(context.?));
+    }
+
+    fn yesNo(context: ?*anyopaque, label: []const u8, default: bool) anyerror!bool {
+        const self = from(context);
+        return promptYesNo(self.allocator, self.io, self.out, label, default);
+    }
+
+    fn choose(context: ?*anyopaque, label: []const u8, choices: []const []const u8, default: usize) anyerror!usize {
+        const self = from(context);
+        while (true) {
+            var range_buffer: [24]u8 = undefined;
+            var default_buffer: [24]u8 = undefined;
+            try ui.writePromptLabel(self.out, label);
+            try self.out.writeByte(' ');
+            try ui.writeChoice(self.out, try std.fmt.bufPrint(&range_buffer, "1-{d}", .{choices.len}));
+            try self.out.writeByte(' ');
+            try ui.writePromptDefault(self.out, try std.fmt.bufPrint(&default_buffer, "{d}", .{default + 1}));
+            try self.out.writeAll(":\n");
+            for (choices, 1..) |choice, number| {
+                var number_buffer: [24]u8 = undefined;
+                try ui.writeOption(self.out, try std.fmt.bufPrint(&number_buffer, "{d}", .{number}), choice);
+            }
+            try self.out.flush();
+            const input = (readMenuLine(self.allocator, self.io, self.out) catch |err| switch (err) {
+                error.InputTooLong => continue,
+                else => |e| return e,
+            }) orelse return error.InputRequired;
+            if (parseChoiceInput(input, choices.len, default)) |index| return index;
+            try ui.writeWarningLine(self.out, "Enter one of the numbers shown.");
+        }
+    }
+
+    fn text(context: ?*anyopaque, label: []const u8, default: ?[]const u8) anyerror![]const u8 {
+        const self = from(context);
+        while (true) {
+            try ui.writePromptLabel(self.out, label);
+            if (default) |value| {
+                try self.out.writeByte(' ');
+                try ui.writePromptDefault(self.out, value);
+            }
+            try writeInlinePromptEnd(self.io, self.out);
+            const input = (readPromptLine(self.allocator, self.io, self.out) catch |err| switch (err) {
+                error.InputTooLong => continue,
+                else => |e| return e,
+            }) orelse return error.InputRequired;
+            if (input.len != 0) return input;
+            if (default) |value| return self.allocator.dupe(u8, value);
+        }
+    }
+
+    fn toggles(context: ?*anyopaque, title: []const u8, items: []ToggleItem) anyerror!void {
+        const self = from(context);
+        while (true) {
+            try writeToggleMenu(self.out, title, items);
+            try ui.writePromptLabel(self.out, "Type a number to toggle, Enter to continue");
+            try writeInlinePromptEnd(self.io, self.out);
+            const input = (readPromptLine(self.allocator, self.io, self.out) catch |err| switch (err) {
+                error.InputTooLong => continue,
+                else => |e| return e,
+            }) orelse return error.InputRequired;
+            switch (applyToggleInput(items, input)) {
+                .done => return,
+                .toggled => {},
+                .invalid => try ui.writeWarningLine(self.out, "Enter one of the numbers shown, or press Enter."),
+            }
+        }
+    }
+};
+
 fn readMenuLine(allocator: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !?[]const u8 {
     var stdin_file = std.Io.File.stdin();
     if (stdin_file.isTty(io) catch false) {
@@ -860,4 +979,45 @@ test "apply options come from flags, -a defaults, or the menu" {
     automatic.automatic = true;
     const from_defaults = applyOptionsFromFlags(automatic).?;
     try std.testing.expect(from_defaults.verify and !from_defaults.force);
+}
+
+test "toggle menu lists each option with its number, state and description" {
+    var items = [_]ToggleItem{
+        .{ .label = "Back up", .description = "Copy first.", .checked = false },
+        .{ .label = "Verify", .description = "Check hashes.", .checked = true },
+    };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try writeToggleMenu(&output.writer, "Update A -> B", &items);
+    try std.testing.expectEqualStrings(
+        "Update A -> B\n" ++
+            "  [ ] 1  Back up  Copy first.\n" ++
+            "  [x] 2  Verify   Check hashes.\n",
+        output.written(),
+    );
+}
+
+test "toggle input flips one item, finishes on Enter, rejects anything else" {
+    var items = [_]ToggleItem{
+        .{ .label = "A", .description = "a", .checked = false },
+        .{ .label = "B", .description = "b", .checked = true },
+    };
+    try std.testing.expectEqual(ToggleInput.toggled, applyToggleInput(&items, "1"));
+    try std.testing.expect(items[0].checked);
+    try std.testing.expectEqual(ToggleInput.toggled, applyToggleInput(&items, " 2 "));
+    try std.testing.expect(!items[1].checked);
+    try std.testing.expectEqual(ToggleInput.done, applyToggleInput(&items, ""));
+    try std.testing.expectEqual(ToggleInput.invalid, applyToggleInput(&items, "3"));
+    try std.testing.expectEqual(ToggleInput.invalid, applyToggleInput(&items, "0"));
+    try std.testing.expectEqual(ToggleInput.invalid, applyToggleInput(&items, "x"));
+    try std.testing.expect(items[0].checked and !items[1].checked);
+}
+
+test "choice input picks by number, defaults on Enter, rejects anything else" {
+    try std.testing.expectEqual(@as(?usize, 1), parseChoiceInput("2", 3, 0));
+    try std.testing.expectEqual(@as(?usize, 0), parseChoiceInput("", 3, 0));
+    try std.testing.expectEqual(@as(?usize, 2), parseChoiceInput("", 3, 2));
+    try std.testing.expectEqual(@as(?usize, null), parseChoiceInput("4", 3, 0));
+    try std.testing.expectEqual(@as(?usize, null), parseChoiceInput("0", 3, 0));
+    try std.testing.expectEqual(@as(?usize, null), parseChoiceInput("a", 3, 0));
 }
