@@ -3,6 +3,7 @@
 const std = @import("std");
 const fs = @import("core/fs.zig");
 const interrupt = @import("interrupt.zig");
+const path_util = @import("path.zig");
 const reasons = @import("reasons.zig");
 const storage = @import("storage.zig");
 const tar = @import("archive/tar.zig");
@@ -169,9 +170,11 @@ fn unpackZip(allocator: std.mem.Allocator, io: std.Io, path: []const u8, destina
     const central = try zip.readCentral(arena.allocator(), &reader);
     for (central.directories) |directory| {
         try interrupt.check();
+        try checkName(directory);
         try fs.createDirPathBeneath(io, destination, directory);
     }
     for (central.entries) |entry| {
+        try checkName(entry.path);
         try fs.createParentPathBeneath(io, destination, entry.path);
         var output = try fs.createGuardedOutputBeneath(io, destination, entry.path);
         defer output.close(io);
@@ -186,6 +189,7 @@ fn unpackTarZstd(allocator: std.mem.Allocator, io: std.Io, path: []const u8, des
     defer stream.deinit();
     while (try stream.next()) |member| {
         try interrupt.check();
+        try checkName(member.name);
         switch (member.kind) {
             .directory => try fs.createDirPathBeneath(io, destination, member.name),
             .file => {
@@ -198,6 +202,12 @@ fn unpackTarZstd(allocator: std.mem.Allocator, io: std.Io, path: []const u8, des
             else => return error.UnsupportedArchiveEntry,
         }
     }
+}
+
+/// Refuses names Windows would read as outside the folder, such as `..\x`, `C:\x` or
+/// `\\server\x`, the same way applying an archive update does.
+fn checkName(name: []const u8) !void {
+    if (!path_util.windowsPathCompatible(name)) return error.UnsafePath;
 }
 
 const lift_name = ".zift-unpack";
@@ -338,6 +348,35 @@ test "a tar.zst unpacks the same way" {
     defer out.close(io);
     try expectFile(io, out, "ZenlessZoneZeroBeta.exe", "exe");
     try expectFile(io, out, "Data/b.bin", "bravo");
+}
+
+test "names Windows reads as outside the folder are refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try TestPaths.init(allocator, &tmp, "escape.zip");
+    try writeZip(allocator, io, paths.root, paths.archive, &.{
+        .{ .path = "game/a.txt", .data = "alpha" },
+        .{ .path = "..\\escaped.txt", .data = "outside" },
+    });
+    const tar_archive = try std.fs.path.join(allocator, &.{ paths.root, "escape.tar.zst" });
+    {
+        var builder = try tar.Builder.init(allocator, io, paths.root, tar_archive, 3);
+        defer builder.deinit();
+        try builder.add(.{ .path = "game/a.txt", .size = 5, .data = .{ .bytes = "alpha" } }, null);
+        try builder.add(.{ .path = "..\\escaped.txt", .size = 7, .data = .{ .bytes = "outside" } }, null);
+        try builder.finish();
+    }
+
+    for ([_][]const u8{ paths.archive, tar_archive }) |archive| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        try std.testing.expectError(error.Reported, extract(allocator, io, .{ .archive_path = archive, .destination = paths.out, .out = &output.writer, .free_space = plentyOfSpace }));
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "unsafe or repeated file names") != null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "escaped.txt", .{}));
+    }
 }
 
 test "a folder that isn't empty is refused and left alone" {
