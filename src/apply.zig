@@ -166,6 +166,7 @@ fn folderErrorText(err: anyerror) ![]const u8 {
     };
 }
 
+/// The folder the user picks, or null when they skip the backup. Cancelling is `error.Aborted`.
 fn askBackupFolder(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -173,13 +174,25 @@ fn askBackupFolder(
     out: *std.Io.Writer,
     directory_path: []const u8,
     source_version: []const u8,
-) ![]const u8 {
+) !?[]const u8 {
     const source_real = try realPathAlloc(allocator, io, directory_path);
     const suggestion = try backup.suggestedPath(allocator, source_real, source_version);
     while (true) {
         const raw = try prompter.text("Backup folder", suggestion);
         if (try checkBackupFolder(allocator, io, directory_path, raw, out)) |dest| return dest;
+        if (try askWhatNow(prompter) == .skip) return null;
     }
+}
+
+const WhatNow = enum { pick_another, skip };
+
+/// After a problem with the backup folder: pick another, skip the backup, or cancel (`error.Aborted`).
+fn askWhatNow(prompter: Prompter) !WhatNow {
+    return switch (try prompter.choose("What now?", &.{ "Pick another folder", "Skip the backup", "Cancel the update" }, 0)) {
+        0 => .pick_another,
+        1 => .skip,
+        else => error.Aborted,
+    };
 }
 
 fn systemFreeSpace(io: std.Io, path: []const u8) anyerror!?u64 {
@@ -216,6 +229,8 @@ const ZiffConfirmation = struct {
     backup_dir: ?[]const u8,
     /// The folder was typed in the menu, so a problem found later asks again instead of stopping.
     backup_asked: bool = false,
+    /// This run created the backup folder, so it removes it again if the update is declined.
+    backup_created: bool = false,
     /// Free-space lookup. Tests replace it.
     free_space: *const fn (std.Io, []const u8) anyerror!?u64 = systemFreeSpace,
 
@@ -240,7 +255,10 @@ const ZiffConfirmation = struct {
         var backup_totals: backup.Totals = .{};
         if (context.backup_dir != null) {
             if (preview.resuming or preview.already_completed) {
-                try ui.writeWarningLine(context.out, "Back up skipped: this update was already started, so the folder is partly updated.");
+                try ui.writeWarningLine(context.out, if (preview.already_completed)
+                    "Back up skipped: this update was already applied."
+                else
+                    "Back up skipped: this update was already started, so the folder is partly updated.");
                 context.backup_dir = null;
             } else {
                 backup_totals = try context.prepareBackup(preview);
@@ -267,7 +285,14 @@ const ZiffConfirmation = struct {
         }
         if (preview.forced) try ui.writeWarningLine(context.out, "Low disk space; continuing with -f.");
         if (preview.already_completed) try context.out.writeAll("Already applied.\n") else if (preview.resuming) try context.out.writeAll("Resuming interrupted apply.\n");
-        if (!try prompter_mod.confirm(context.prompter, context.out, context.assume_yes)) return false;
+        const confirmed = prompter_mod.confirm(context.prompter, context.out, context.assume_yes) catch |err| {
+            context.removeNewBackupFolder();
+            return err;
+        };
+        if (!confirmed) {
+            context.removeNewBackupFolder();
+            return false;
+        }
         if (context.backup_dir) |dir| try context.copyBackup(dir, backup_totals);
         context.progress.start("Applying");
         return true;
@@ -285,10 +310,15 @@ const ZiffConfirmation = struct {
                 try ui.writeWarningLine(self.out, backup.problemText(.not_empty));
                 try ui.writeField(self.out, "Folder:", dest);
                 if (!self.backup_asked) return error.Reported;
-                self.backup_dir = try askBackupFolder(self.allocator, self.io, self.prompter, self.out, self.directory_path, self.header.source_identity);
+                try self.pickAnotherOrSkip();
                 continue;
             }
+            const existed = if (std.Io.Dir.cwd().statFile(self.io, dest, .{})) |_| true else |err| switch (err) {
+                error.FileNotFound => false,
+                else => return err,
+            };
             try std.Io.Dir.cwd().createDirPath(self.io, dest);
+            self.backup_created = !existed;
             const same_volume = backup.sameVolume(source_real, dest);
             const needed = backup.neededBytes(totals.bytes, preview.estimated_extra_bytes, same_volume);
             const free = (self.free_space(self.io, dest) catch null) orelse {
@@ -297,14 +327,23 @@ const ZiffConfirmation = struct {
             };
             if (free >= needed) return totals;
             try writeSpaceError(self.out, dest, needed, free, same_volume);
-            std.Io.Dir.cwd().deleteDir(self.io, dest) catch {};
-            switch (try self.prompter.choose("What now?", &.{ "Pick another folder", "Skip the backup", "Cancel the update" }, 0)) {
-                0 => self.backup_dir = try askBackupFolder(self.allocator, self.io, self.prompter, self.out, self.directory_path, self.header.source_identity),
-                1 => self.backup_dir = null,
-                else => return error.Aborted,
-            }
+            self.removeNewBackupFolder();
+            try self.pickAnotherOrSkip();
         }
         return totals;
+    }
+
+    fn pickAnotherOrSkip(self: *ZiffConfirmation) !void {
+        self.backup_dir = switch (try askWhatNow(self.prompter)) {
+            .pick_another => try askBackupFolder(self.allocator, self.io, self.prompter, self.out, self.directory_path, self.header.source_identity),
+            .skip => null,
+        };
+    }
+
+    /// Removes the backup folder if this run created it. Only an empty folder is removed.
+    fn removeNewBackupFolder(self: *ZiffConfirmation) void {
+        if (self.backup_created) if (self.backup_dir) |dir| std.Io.Dir.cwd().deleteDir(self.io, dir) catch {};
+        self.backup_created = false;
     }
 
     fn copyBackup(self: *ZiffConfirmation, dest: []const u8, totals: backup.Totals) !void {
@@ -317,9 +356,10 @@ const ZiffConfirmation = struct {
         backup.copyTree(self.allocator, self.io, install, target, self.progress) catch |err| {
             self.progress.stop();
             try ui.writeErrorPrefix(self.out);
-            try self.out.writeAll(" backup stopped; the game folder has not been changed\n");
+            try self.out.writeAll(" backup stopped before it finished, so the backup folder is incomplete; the game folder has not been changed\n");
             try ui.writeField(self.out, "Backup folder:", dest);
             try ui.writeField(self.out, "Reason:", @errorName(err));
+            try self.out.writeAll("Delete the incomplete backup folder before backing up again.\n");
             return if (err == error.Interrupted) error.Interrupted else error.Reported;
         };
         self.progress.finish();
@@ -853,7 +893,7 @@ test "a backup folder that can't be created is refused in plain words, and the m
     try std.testing.expect(std.mem.indexOf(u8, flagged.written(), "cannot apply Ziff delta") == null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "install/target.bin", .{}));
 
-    var script: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .text = blocked }, .{ .text = paths.backup } } };
+    var script: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .text = blocked }, .{ .choose = 0 }, .{ .text = paths.backup } } };
     var asked: std.Io.Writer.Allocating = .init(allocator);
     defer asked.deinit();
     try run(allocator, io, .{ .delta_path = paths.delta, .directory_path = paths.install, .assume_yes = true, .prompter = script.prompter(), .out = &asked.writer });
@@ -1000,4 +1040,119 @@ test "Back up is skipped when an update resumes" {
     try std.testing.expect(try ZiffConfirmation.callback(&confirmation, resuming));
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "Back up skipped") != null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "backup", .{}));
+}
+
+test "a skipped backup says partly updated only when the update was partly applied" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "install", .default_dir);
+    const paths = try TestPaths.init(allocator, &tmp);
+    const header: ziff.Header = .{};
+    var progress_output: std.Io.Writer.Allocating = .init(allocator);
+    var progress: ui.Operation = .{ .io = io, .writer = &progress_output.writer };
+    defer progress.stop();
+    var script: prompter_mod.Scripted = .{ .answers = &.{} };
+
+    var finished_output: std.Io.Writer.Allocating = .init(allocator);
+    var finished = testConfirmation(allocator, io, &finished_output.writer, &progress, &header, &script, paths.install, paths.backup, unknownFreeSpace);
+    var completed = test_preview;
+    completed.already_completed = true;
+    try std.testing.expect(try ZiffConfirmation.callback(&finished, completed));
+    try std.testing.expect(std.mem.indexOf(u8, finished_output.written(), "Back up skipped") != null);
+    try std.testing.expect(std.mem.indexOf(u8, finished_output.written(), "partly updated") == null);
+
+    var partial_output: std.Io.Writer.Allocating = .init(allocator);
+    var partial = testConfirmation(allocator, io, &partial_output.writer, &progress, &header, &script, paths.install, paths.backup, unknownFreeSpace);
+    var resuming = test_preview;
+    resuming.resuming = true;
+    try std.testing.expect(try ZiffConfirmation.callback(&partial, resuming));
+    try std.testing.expect(std.mem.indexOf(u8, partial_output.written(), "partly updated") != null);
+}
+
+test "a stopped backup says the backup folder is incomplete" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "install", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "install/old.txt", .data = "before" });
+    try tmp.dir.createDir(io, "backup", .default_dir);
+    const paths = try TestPaths.init(allocator, &tmp);
+    const header: ziff.Header = .{};
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    var progress: ui.Operation = .{ .io = io, .writer = &output.writer };
+    defer progress.stop();
+
+    var script: prompter_mod.Scripted = .{ .answers = &.{} };
+    var confirmation = testConfirmation(allocator, io, &output.writer, &progress, &header, &script, paths.install, paths.backup, unknownFreeSpace);
+    @import("interrupt.zig").request();
+    defer @import("interrupt.zig").reset();
+    try std.testing.expectError(error.Interrupted, confirmation.copyBackup(paths.backup, .{ .bytes = 6, .files = 1 }));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "incomplete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "game folder has not been changed") != null);
+}
+
+test "answering no at Continue? removes a backup folder it created and keeps one the user made" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "install", .default_dir);
+    try tmp.dir.createDir(io, "mine", .default_dir);
+    const paths = try TestPaths.init(allocator, &tmp);
+    const mine = try std.fs.path.join(allocator, &.{ paths.root, "mine" });
+    const header: ziff.Header = .{};
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    var progress: ui.Operation = .{ .io = io, .writer = &output.writer };
+    defer progress.stop();
+
+    var decline_new: prompter_mod.Scripted = .{ .answers = &.{.{ .yes_no = false }} };
+    var created = testConfirmation(allocator, io, &output.writer, &progress, &header, &decline_new, paths.install, paths.backup, unknownFreeSpace);
+    created.assume_yes = false;
+    try std.testing.expect(!try ZiffConfirmation.callback(&created, test_preview));
+    try std.testing.expect(decline_new.finished());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "backup", .{}));
+
+    var decline_mine: prompter_mod.Scripted = .{ .answers = &.{.{ .yes_no = false }} };
+    var existing = testConfirmation(allocator, io, &output.writer, &progress, &header, &decline_mine, paths.install, mine, unknownFreeSpace);
+    existing.assume_yes = false;
+    try std.testing.expect(!try ZiffConfirmation.callback(&existing, test_preview));
+    _ = try tmp.dir.statFile(io, "mine", .{});
+}
+
+test "the backup folder question can skip the backup or cancel the update" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "install", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "a file, not a folder" });
+    try writeTestZiff(allocator, io, tmp.dir);
+    const paths = try TestPaths.init(allocator, &tmp);
+    defer paths.deinit(allocator);
+    const blocked = try std.fs.path.join(allocator, &.{ paths.root, "blocker", "backup" });
+    defer allocator.free(blocked);
+
+    var cancel: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .text = blocked }, .{ .choose = 2 } } };
+    var cancelled: std.Io.Writer.Allocating = .init(allocator);
+    defer cancelled.deinit();
+    try std.testing.expectError(error.Aborted, run(allocator, io, .{ .delta_path = paths.delta, .directory_path = paths.install, .assume_yes = true, .prompter = cancel.prompter(), .out = &cancelled.writer }));
+    try std.testing.expect(cancel.finished());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "install/target.bin", .{}));
+
+    var skip: prompter_mod.Scripted = .{ .answers = &.{ .{ .toggles = &.{ true, true, false } }, .{ .text = blocked }, .{ .choose = 1 } } };
+    var skipped: std.Io.Writer.Allocating = .init(allocator);
+    defer skipped.deinit();
+    try run(allocator, io, .{ .delta_path = paths.delta, .directory_path = paths.install, .assume_yes = true, .prompter = skip.prompter(), .out = &skipped.writer });
+    try std.testing.expect(skip.finished());
+    try std.testing.expect(std.mem.indexOf(u8, skipped.written(), "    Backup:") == null);
+    _ = try tmp.dir.statFile(io, "install/target.bin", .{});
 }
