@@ -134,6 +134,19 @@ pub fn clean(allocator: std.mem.Allocator, io: std.Io, request: CleanRequest) !v
     return clean_mod.run(allocator, io, request.directory, request.complete, request.assume_yes, request.verify, request.prompter, request.out);
 }
 
+pub const VerifyRequest = struct {
+    directory: []const u8,
+    out: *std.Io.Writer,
+};
+
+/// Checks every file the installed software's own list names (for Zenless Zone Zero,
+/// `pkg_version`): there, the right size and the right hash. Changes nothing. Each problem
+/// is printed on `request.out`; returns whether there were any. `error.Reported` (explained
+/// on `out`) when the folder has no such list with hashes.
+pub fn verify(allocator: std.mem.Allocator, io: std.Io, request: VerifyRequest) !bool {
+    return clean_mod.verifyOnly(allocator, io, request.directory, request.out);
+}
+
 /// Helpers for programs that test their own use of Zift.
 pub const testing = struct {
     pub const File = struct { path: []const u8, data: []const u8 };
@@ -223,6 +236,46 @@ test "the testing helpers make a ZIP and a .ziff that update a fake client's ver
     try applyDelta(allocator, io, .{ .delta_path = ziff_path, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
     try std.testing.expectEqualStrings("CNBetaWin3.3.4", (try detectIdentity(allocator, io, game)).?.version);
     _ = try std.Io.Dir.cwd().statFile(io, try std.fs.path.join(allocator, &.{ game, "ZenlessZoneZeroBeta.exe" }), .{});
+}
+
+test "verify reports missing and changed files, and removes nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta.exe", .data = "1" });
+    try tmp.dir.createDirPath(io, "ZenlessZoneZeroBeta_Data/StreamingAssets");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk", .data = "2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta_Data/StreamingAssets/extra.blk", .data = "not listed" });
+    // md5("1") and md5("2").
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_version", .data = "{\"remoteName\":\"ZenlessZoneZeroBeta.exe\",\"md5\":\"c4ca4238a0b923820dcc509a6f75849b\",\"fileSize\":1}\n" ++
+        "{\"remoteName\":\"ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk\",\"md5\":\"c81e728d9d4c2f636f067f89cc14862c\",\"fileSize\":1}\n" });
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try std.testing.expect(!try verify(allocator, io, .{ .directory = root, .out = &output.writer }));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Complete!") != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk", .data = "3" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_version", .data = "{\"remoteName\":\"ZenlessZoneZeroBeta.exe\",\"md5\":\"c4ca4238a0b923820dcc509a6f75849b\",\"fileSize\":1}\n" ++
+        "{\"remoteName\":\"ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk\",\"md5\":\"c81e728d9d4c2f636f067f89cc14862c\",\"fileSize\":1}\n" ++
+        "{\"remoteName\":\"ZenlessZoneZeroBeta_Data/StreamingAssets/b.blk\",\"md5\":\"c81e728d9d4c2f636f067f89cc14862c\",\"fileSize\":1}\n" });
+    output.clearRetainingCapacity();
+    try std.testing.expect(try verify(allocator, io, .{ .directory = root, .out = &output.writer }));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk has the wrong MD5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "ZenlessZoneZeroBeta_Data/StreamingAssets/b.blk is missing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Verify found 2 problems.") != null);
+    // Nothing was removed or repaired.
+    try std.testing.expectEqualStrings("not listed", try tmp.dir.readFileAlloc(io, "ZenlessZoneZeroBeta_Data/StreamingAssets/extra.blk", allocator, .limited(16)));
+    try std.testing.expectEqualStrings("3", try tmp.dir.readFileAlloc(io, "ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk", allocator, .limited(16)));
+
+    // Without the game's file list there's nothing to check against.
+    try tmp.dir.deleteFile(io, "pkg_version");
+    output.clearRetainingCapacity();
+    try std.testing.expectError(error.Reported, verify(allocator, io, .{ .directory = root, .out = &output.writer }));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "No complete file list with hashes was found") != null);
 }
 
 test "every public library function compiles" {

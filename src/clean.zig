@@ -205,6 +205,61 @@ pub fn run(
     try ui.complete(out, had_errors);
 }
 
+/// Hashes every file the installed software's own list names, and removes nothing. Each
+/// file that's missing or differs is printed. True when there were any.
+pub fn verifyOnly(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, out: *std.Io.Writer) !bool {
+    const detected = (integrations.detect(io, directory) catch |err| return reportVerifyAccessError(out, directory, err)) orelse {
+        try ui.writeWarningLine(out, "Software not supported.");
+        return error.Reported;
+    };
+    const view = integrations.inspectInstall(allocator, io, detected.software, directory) catch |err|
+        return integrations.reportExpectedError(out, detected.software, directory, err);
+    if (!hasAuthoritativeExpected(view)) {
+        try ui.writeWarningLine(out, "No complete file list with hashes was found, so nothing can be verified.");
+        return error.Reported;
+    }
+    const expected = view.state.?.expected;
+    var progress: ui.Progress = .{
+        .io = io,
+        .writer = out,
+        .label = "Verifying",
+        .total_bytes = verify.totalSize(expected),
+        .total_files = expected.entries.len,
+        .show_speed = true,
+    };
+    try progress.start();
+    errdefer progress.abort();
+    const failures = verify.hashProblems(allocator, io, directory, expected.entries, &progress) catch |err|
+        return reportVerifyAccessError(out, directory, err);
+    defer allocator.free(failures);
+    try progress.finish();
+    for (failures) |failure| try verify.printFailure(out, failure);
+    try out.writeByte('\n');
+    if (failures.len == 0) {
+        try ui.writeSuccessLine(out, "Complete!");
+        return false;
+    }
+    try ui.warning(out);
+    try out.print("Verify found {d} problem", .{failures.len});
+    if (failures.len != 1) try out.writeByte('s');
+    try out.writeAll(".");
+    try ui.reset(out);
+    try out.writeByte('\n');
+    return true;
+}
+
+fn reportVerifyAccessError(out: *std.Io.Writer, directory: []const u8, err: anyerror) anyerror {
+    switch (err) {
+        error.AccessDenied, error.FileNotFound, error.NotDir, error.IsDir => {
+            ui.writeErrorPrefix(out) catch return err;
+            out.writeAll(" cannot access directory for verifying\n") catch return err;
+            ui.writeField(out, "Directory:", directory) catch return err;
+            return error.Reported;
+        },
+        else => return err,
+    }
+}
+
 fn deletePlanned(io: std.Io, root: std.Io.Dir, extras: []const Extra, progress: *ui.Progress) !bool {
     var had_errors = false;
     for (extras) |extra| {

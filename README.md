@@ -58,6 +58,7 @@ Zift is also a Zig module named `zift` (`src/root.zig`):
 
 - `detectIdentity` and `readZiffInfo` tell you what's installed and what a `.ziff` updates between.
 - `applyDelta` and `clean` take a `Prompter`, so a front end decides how questions are asked. `TerminalPrompter` asks them like the Zift CLI does.
+- `verify` hashes every file the installed software's own list names, and changes nothing. (`clean`'s verify flag removes extra files first.)
 - `apply_option_definitions` lists the pre-update options with their descriptions, for showing them in another interface.
 - `inspectArchive` and `extractArchive` unpack a whole `.zip` or `.tar.zst` into a new or empty folder, such as a full game client. A ZIP's size is checked against the free space first, and a stopped unpack removes what it unpacked.
 - `reasonText` and `writeReason` describe errors in plain words. An error with no wording yet gets a code to quote in a bug report.
