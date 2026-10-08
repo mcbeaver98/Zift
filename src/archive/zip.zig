@@ -338,7 +338,9 @@ fn localDataOffset(reader: *std.Io.File.Reader, entry: Entry) !u64 {
     if (!std.mem.eql(u8, &local_header.signature, &std.zip.local_file_header_sig)) {
         return error.ZipBadFileOffset;
     }
-    if (local_header.version_needed_to_extract != entry.zip_entry.version_needed_to_extract) return error.ZipMismatchVersionNeeded;
+    // "Version needed" isn't compared: big archives give 4.5 (Zip64) in the file list for a
+    // file stored past 4 GiB, but 2.0 or 1.0 in its own local header, which doesn't need
+    // Zip64. Reading the data doesn't depend on it; the checks below cover what does.
     if (@as(u16, @bitCast(local_header.flags)) != @as(u16, @bitCast(entry.zip_entry.flags))) return error.ZipMismatchFlags;
     if (local_header.last_modification_time != entry.zip_entry.last_modification_time) return error.ZipMismatchModTime;
     if (local_header.last_modification_date != entry.zip_entry.last_modification_date) return error.ZipMismatchModDate;

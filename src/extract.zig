@@ -300,6 +300,33 @@ test "a zip unpacks into a new folder without its single top folder" {
     try std.testing.expectError(error.FileNotFound, out.statFile(io, lift_name, .{}));
 }
 
+test "a zip whose local header needs a lower version than its file list says unpacks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try TestPaths.init(allocator, &tmp, "client.zip");
+    try writeZip(allocator, io, paths.root, paths.archive, &.{.{ .path = "ZenlessZoneZeroBeta.exe", .data = "exe" }});
+    // Big archives look like this: a file stored past 4 GiB needs Zip64 in the file list
+    // (version 4.5) but not in its own local header (2.0 or 1.0). Found in a real 73 GiB
+    // client ZIP made on Windows.
+    var file = try tmp.dir.openFile(io, "client.zip", .{ .mode = .read_write });
+    defer file.close(io);
+    var version: [2]u8 = undefined;
+    _ = try file.readPositionalAll(io, &version, 4);
+    const lower: u16 = if (std.mem.readInt(u16, &version, .little) == 20) 10 else 20;
+    std.mem.writeInt(u16, &version, lower, .little);
+    try file.writePositionalAll(io, &version, 4);
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try extract(allocator, io, .{ .archive_path = paths.archive, .destination = paths.out, .out = &output.writer, .free_space = plentyOfSpace });
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+    try expectFile(io, out, "ZenlessZoneZeroBeta.exe", "exe");
+}
+
 test "an archive with several top-level items keeps its layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
