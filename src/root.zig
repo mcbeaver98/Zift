@@ -103,6 +103,18 @@ pub fn applyDelta(allocator: std.mem.Allocator, io: std.Io, request: ApplyReques
     return apply.run(allocator, io, request);
 }
 
+/// Whether a `.ziff` update of `directory` was stopped part-way (Ctrl+C, an error, or a
+/// crash), leaving some files updated and some not. `applyDelta` with the same `.ziff`
+/// finishes it.
+pub fn unfinishedUpdate(io: std.Io, directory: []const u8) !bool {
+    var dir = std.Io.Dir.cwd().openDir(io, directory, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |e| return e,
+    };
+    defer dir.close(io);
+    return @import("apply/inplace.zig").unfinished(io, dir);
+}
+
 pub const ArchiveKind = extract_mod.Kind;
 pub const ArchiveInfo = extract_mod.Info;
 pub const ExtractRequest = extract_mod.Request;
@@ -125,13 +137,15 @@ pub const CleanRequest = struct {
     complete: bool = false,
     verify: bool = false,
     assume_yes: bool = false,
+    /// List each file and folder to remove before asking, not only how many.
+    list_files: bool = false,
     prompter: Prompter,
     out: *std.Io.Writer,
 };
 
 /// Removes files the installed software doesn't list, then checks (or with `verify`, hashes) the rest.
 pub fn clean(allocator: std.mem.Allocator, io: std.Io, request: CleanRequest) !void {
-    return clean_mod.run(allocator, io, request.directory, request.complete, request.assume_yes, request.verify, request.prompter, request.out);
+    return clean_mod.run(allocator, io, request.directory, request.complete, request.assume_yes, request.verify, request.list_files, request.prompter, request.out);
 }
 
 pub const VerifyRequest = struct {
@@ -203,6 +217,33 @@ pub const testing = struct {
         }
         output.close(io);
         try ziff_file.finish(scratch, io, dir, name, .{ .files = files, .ops = ops, .units = units, .sources = &.{}, .removed = &.{} });
+    }
+
+    /// Starts applying the `.ziff` at `delta_path` to `directory` and stops it, as Ctrl+C
+    /// would, once its first file is written: an update stopped part-way, which `applyDelta`
+    /// with the same `.ziff` finishes.
+    pub fn stopUpdatePartWay(allocator: std.mem.Allocator, io: std.Io, delta_path: []const u8, directory: []const u8) !void {
+        const fs = @import("core/fs.zig");
+        const inplace = @import("apply/inplace.zig");
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var install = try std.Io.Dir.cwd().openDir(io, directory, .{ .access_sub_paths = true, .iterate = true });
+        defer install.close(io);
+        var container = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(delta_path) orelse ".", .{});
+        defer container.close(io);
+        var package = try fs.openReadContentAuthority(io, container, std.fs.path.basename(delta_path));
+        defer package.close(io);
+        var opened = try ziff_file.openFile(arena.allocator(), io, package);
+        defer opened.deinit();
+        const Stop = struct {
+            fn event(_: ?*anyopaque, name: []const u8, _: u64) !void {
+                if (std.mem.eql(u8, name, "after-output-write")) interrupt.request();
+            }
+        };
+        defer interrupt.reset();
+        if (inplace.run(arena.allocator(), io, package, &opened, install, .{ .event = Stop.event })) |_| {
+            return error.UpdateNotStopped;
+        } else |err| if (err != error.Interrupted) return err;
     }
 };
 
@@ -276,6 +317,90 @@ test "verify reports missing and changed files, and removes nothing" {
     output.clearRetainingCapacity();
     try std.testing.expectError(error.Reported, verify(allocator, io, .{ .directory = root, .out = &output.writer }));
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "No complete file list with hashes was found") != null);
+}
+
+test "clean can list the files it would remove before asking" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta.exe", .data = "1" });
+    try tmp.dir.createDirPath(io, "ZenlessZoneZeroBeta_Data/StreamingAssets");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk", .data = "2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta_Data/StreamingAssets/old.blk", .data = "leftover" });
+    // md5("1") and md5("2").
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_version", .data = "{\"remoteName\":\"ZenlessZoneZeroBeta.exe\",\"md5\":\"c4ca4238a0b923820dcc509a6f75849b\",\"fileSize\":1}\n" ++
+        "{\"remoteName\":\"ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk\",\"md5\":\"c81e728d9d4c2f636f067f89cc14862c\",\"fileSize\":1}\n" });
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    var declined: ScriptedPrompter = .{ .answers = &.{.{ .yes_no = false }} };
+    try std.testing.expectError(error.Aborted, clean(allocator, io, .{ .directory = root, .list_files = true, .prompter = declined.prompter(), .out = &output.writer }));
+    const listed = std.mem.indexOf(u8, output.written(), "    ZenlessZoneZeroBeta_Data/StreamingAssets/old.blk\n") orelse return error.TestExpectedListedFile;
+    try std.testing.expect(listed > std.mem.indexOf(u8, output.written(), "Files to remove:").?);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "a.blk") == null);
+    try std.testing.expectEqualStrings("leftover", try tmp.dir.readFileAlloc(io, "ZenlessZoneZeroBeta_Data/StreamingAssets/old.blk", allocator, .limited(16)));
+
+    // Zift's own CLI only shows how many.
+    output.clearRetainingCapacity();
+    var again: ScriptedPrompter = .{ .answers = &.{.{ .yes_no = false }} };
+    try std.testing.expectError(error.Aborted, clean(allocator, io, .{ .directory = root, .prompter = again.prompter(), .out = &output.writer }));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "old.blk") == null);
+}
+
+test "an update stopped part-way is unfinished until the same .ziff finishes it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "game/ZenlessZoneZeroBeta_Data");
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta.exe", .data = "exe" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta_Data/resources.assets", .data = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.3\"}" });
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const game = try std.fs.path.join(allocator, &.{ root, "game" });
+    const ziff_path = try std.fs.path.join(allocator, &.{ root, "update.ziff" });
+    try testing.writeZiff(allocator, io, ziff_path, .{
+        .source_version = "CNBetaWin3.3.3",
+        .target_version = "CNBetaWin3.3.4",
+        .files = &.{.{ .path = "ZenlessZoneZeroBeta_Data/resources.assets", .data = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.4\"}" }},
+    });
+    try std.testing.expect(!try unfinishedUpdate(io, game));
+
+    // Ctrl+C at "Continue?" stops it before anything is written.
+    const StopAtContinue = struct {
+        fn yesNo(_: ?*anyopaque, _: []const u8, _: bool) anyerror!bool {
+            requestStop();
+            return true;
+        }
+        fn choose(_: ?*anyopaque, _: []const u8, _: []const []const u8, _: usize) anyerror!usize {
+            return error.TestUnexpectedQuestion;
+        }
+        fn text(_: ?*anyopaque, _: []const u8, _: ?[]const u8) anyerror![]const u8 {
+            return error.TestUnexpectedQuestion;
+        }
+        fn toggles(_: ?*anyopaque, _: []const u8, _: []prompter.ToggleItem) anyerror!void {
+            return error.TestUnexpectedQuestion;
+        }
+        const vtable: Prompter.VTable = .{ .yesNo = yesNo, .choose = choose, .text = text, .toggles = toggles };
+    };
+    defer clearStop();
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try std.testing.expectError(error.Interrupted, applyDelta(allocator, io, .{ .delta_path = ziff_path, .directory_path = game, .options = .{}, .prompter = .{ .context = null, .vtable = &StopAtContinue.vtable }, .out = &output.writer }));
+    clearStop();
+    try std.testing.expect(!try unfinishedUpdate(io, game));
+
+    // Stopped once it has started writing.
+    try testing.stopUpdatePartWay(allocator, io, ziff_path, game);
+    try std.testing.expect(try unfinishedUpdate(io, game));
+
+    var script: ScriptedPrompter = .{ .answers = &.{} };
+    try applyDelta(allocator, io, .{ .delta_path = ziff_path, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
+    try std.testing.expect(!try unfinishedUpdate(io, game));
+    try std.testing.expectEqualStrings("CNBetaWin3.3.4", (try detectIdentity(allocator, io, game)).?.version);
 }
 
 test "every public library function compiles" {

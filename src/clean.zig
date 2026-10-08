@@ -80,6 +80,7 @@ pub fn run(
     complete: bool,
     assume_yes: bool,
     verify_md5: bool,
+    list_files: bool,
     prompter: prompter_mod.Prompter,
     out: *std.Io.Writer,
 ) !void {
@@ -155,6 +156,10 @@ pub fn run(
         return;
     }
 
+    if (list_files) {
+        for (p.removals) |extra| try out.print("    {s}\n", .{extra.path});
+        for (cache_plan.removals) |folder| try out.print("    {s}/ (folder)\n", .{folder.path});
+    }
     if (!try prompter_mod.confirm(prompter, out, assume_yes)) return error.Aborted;
     try out.flush();
 
@@ -874,7 +879,7 @@ test "complete clean without an authoritative manifest is report only" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     var script: @import("prompter.zig").Scripted = .{ .answers = &.{} };
-    try run(allocator, io, root, true, true, true, script.prompter(), &output.writer);
+    try run(allocator, io, root, true, true, true, false, script.prompter(), &output.writer);
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "Hashes are unavailable"));
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "Hashes are unavailable").? < std.mem.indexOf(u8, output.written(), "Scanning").?);

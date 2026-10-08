@@ -129,6 +129,17 @@ fn decodeState(bytes: []const u8) !State {
         result.next > result.units or (result.complete and result.next != result.units)) return error.InvalidInplaceJournal;
     return result;
 }
+/// Whether an in-place apply into `root` stopped before it finished. Applying the same
+/// package again resumes it.
+pub fn unfinished(io: std.Io, root: std.Io.Dir) !bool {
+    // One byte more, so a longer file is refused like Zift's own apply refuses it.
+    var bytes: [state_length + 1]u8 = undefined;
+    const state = root.readFile(io, work_name ++ "/state", &bytes) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |e| return e,
+    };
+    return !(try decodeState(state)).complete;
+}
 fn exact(io: std.Io, file: std.Io.File, bytes: []u8, offset: u64) !void {
     try interrupt.check();
     if (try fs.readAllAt(io, file, bytes, offset) != bytes.len) return error.ShortInplaceRead;
