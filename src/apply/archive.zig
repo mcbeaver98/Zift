@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 
 const activity = @import("../activity.zig");
 const integrity_run = @import("integrity_run.zig");
+const package_backup = @import("package_backup.zig");
 const package_read = @import("package_read.zig");
 const clean = @import("../clean.zig");
 const delta = @import("../delta.zig");
@@ -43,7 +44,9 @@ pub const Options = struct {
 /// - a deleted path the package also writes keeps the new file;
 /// - each built file is checked against the package's file lists. A game file that fails to
 ///   build or check stops the update before the swap, with nothing changed (`error.Reported`);
-///   a voice file that fails is left as it was and isn't swapped in.
+///   a voice file that fails is left as it was and isn't swapped in;
+/// - too little free space is refused without offering `-f`;
+/// - with `backup_path`, the files the swap replaces or deletes are backed up right before it.
 pub const PackageMode = struct {
     /// Every path the package's manifests list only in an Audio_*_pkg_version.
     voice_paths: *const std.StringHashMapUnmanaged(void),
@@ -51,6 +54,10 @@ pub const PackageMode = struct {
     leave: *const std.StringHashMapUnmanaged(void),
     /// Filled with every voice path left as it was (misfits, and voice files that failed).
     skipped_voice: *std.ArrayList([]const u8),
+    /// "Back up": where to save, right before the swap, the game's files the swap replaces or
+    /// deletes and its file lists (`package_backup.write`). Its size counts in the free-space
+    /// check. A backup that can't be written stops the update with nothing changed.
+    backup_path: ?[]const u8 = null,
 };
 
 /// Whether package mode leaves out the entry `entry_path` (whose patch target, if it's a
@@ -1053,10 +1060,18 @@ fn standardPreflight(
     if (try options.free_space(io, directory_path)) |available| {
         var required_buf: [64]u8 = undefined;
         var available_buf: [64]u8 = undefined;
-        try ui.writeField(out, "Space required:", try ui.bytes(&required_buf, space_required));
-        try ui.writeField(out, "Space available:", try ui.bytes(&available_buf, available));
+        const required_text = try ui.bytes(&required_buf, space_required);
+        const available_text = try ui.bytes(&available_buf, available);
+        try ui.writeField(out, "Space required:", required_text);
+        try ui.writeField(out, "Space available:", available_text);
         if (space_required > available) {
             try out.writeByte('\n');
+            if (options.package != null) {
+                // Packages have no -f.
+                try out.print("Not enough free space to update the game: it needs {s}, and {s} is free. Free up space and run it again.\n", .{ required_text, available_text });
+                try out.flush();
+                return error.Reported;
+            }
             if (options.force) {
                 try ui.writeWarningLine(out, "Low disk space; continuing with -f.");
             } else {
@@ -1104,6 +1119,44 @@ fn removalsNotWritten(allocator: std.mem.Allocator, removals: []const []const u8
     return kept.toOwnedSlice(allocator);
 }
 
+/// What package mode backs up: the files the package writes or deletes, and the game's own
+/// file lists (`package_backup.write` saves the ones that are there).
+fn packageBackupPaths(allocator: std.mem.Allocator, io: std.Io, directory_path: []const u8, writes: []const []const u8, removals: []const []const u8) ![]const []const u8 {
+    return std.mem.concat(allocator, []const u8, &.{ writes, removals, try package_backup.gameLists(allocator, io, directory_path) });
+}
+
+/// The backup's size, for the free-space check: 0 unless package mode backs up.
+fn packageBackupSize(allocator: std.mem.Allocator, io: std.Io, directory_path: []const u8, mode: ?PackageMode, writes: []const []const u8, removals: []const []const u8) !u64 {
+    const value = mode orelse return 0;
+    if (value.backup_path == null) return 0;
+    return package_backup.size(io, directory_path, try packageBackupPaths(allocator, io, directory_path, writes, removals));
+}
+
+/// Package mode's "Back up", right before the swap: the files the swap replaces or deletes,
+/// and the game's file lists, as they are now. One that can't be written stops the update
+/// with nothing changed (explained, `error.Reported`).
+fn backUpPackageStage(allocator: std.mem.Allocator, io: std.Io, directory_path: []const u8, backup_path: []const u8, stage: *const Stage, out: *std.Io.Writer) !void {
+    const paths = try packageBackupPaths(allocator, io, directory_path, try stage.paths(allocator), stage.removals);
+    var progress: ui.Progress = .{
+        .io = io,
+        .writer = out,
+        .label = "Backing up",
+        .total_bytes = package_backup.size(io, directory_path, paths) catch 0,
+        .show_speed = true,
+    };
+    try progress.start();
+    _ = package_backup.write(allocator, io, directory_path, backup_path, paths, &progress) catch |err| {
+        progress.abort();
+        if (err == error.Interrupted or err == error.Canceled or err == error.OutOfMemory) return err;
+        try out.print("Couldn't back up the files this update replaces into {s}: ", .{backup_path});
+        try reasons.writeInline(out, err);
+        try out.writeAll(" Nothing was changed.\n");
+        try out.flush();
+        return error.Reported;
+    };
+    try progress.finish();
+}
+
 fn applyStandardZip(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1146,7 +1199,8 @@ fn applyStandardZip(
     };
     try checking.finish();
     try reportSourceProblems(out, space.sources);
-    try standardPreflight(io, archive_size, delta_path, directory_path, options, controls.method, target_paths.len, controls.removals.len, identity, controls.source_identity, space.required, out);
+    const backup_size = packageBackupSize(allocator, io, directory_path, options.package, target_paths, controls.removals) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    try standardPreflight(io, archive_size, delta_path, directory_path, options, controls.method, target_paths.len, controls.removals.len, identity, controls.source_identity, space.required +| backup_size, out);
     try out.flush();
 
     var workspace = transaction.Workspace.create(allocator, io, preflight_directory, path_layout.representability_paths) catch |err| return reportApplyError(out, delta_path, directory_path, err);
@@ -1159,6 +1213,7 @@ fn applyStandardZip(
     defer mutations.deinit();
     const had_errors = validateStandardStage(io, directory_path, &preflight_directory, &stage, package, options.package != null, verify_hashes, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     if (options.package) |mode| settlePackageStage(allocator, io, preflight_directory, mode, &stage, package, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    if (options.package) |mode| if (mode.backup_path) |backup_path| try backUpPackageStage(allocator, io, directory_path, backup_path, &stage, out);
     mutations.validateBindings(preflight_directory) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     try out.writeByte('\n');
@@ -1845,7 +1900,8 @@ fn applyStandardTar(
     };
     try checking.finish();
     try reportSourceProblems(out, space.sources);
-    try standardPreflight(io, archive_size, delta_path, directory_path, options, scan.controls.method, target_paths.len, scan.controls.removals.len, scan.identity, scan.controls.source_identity, space.required, out);
+    const backup_size = packageBackupSize(allocator, io, directory_path, options.package, target_paths, scan.controls.removals) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    try standardPreflight(io, archive_size, delta_path, directory_path, options, scan.controls.method, target_paths.len, scan.controls.removals.len, scan.identity, scan.controls.source_identity, space.required +| backup_size, out);
     try out.flush();
 
     var workspace = transaction.Workspace.create(allocator, io, preflight_directory, path_layout.representability_paths) catch |err| return reportApplyError(out, delta_path, directory_path, err);
@@ -1859,6 +1915,7 @@ fn applyStandardTar(
     defer mutations.deinit();
     const had_errors = validateStandardStage(io, directory_path, &preflight_directory, &stage, scan.package, options.package != null, verify_hashes, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     if (options.package) |mode| settlePackageStage(allocator, io, preflight_directory, mode, &stage, scan.package, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    if (options.package) |mode| if (mode.backup_path) |backup_path| try backUpPackageStage(allocator, io, directory_path, backup_path, &stage, out);
     mutations.validateBindings(preflight_directory) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     try out.writeByte('\n');
@@ -2287,12 +2344,15 @@ fn settlePackageStage(
     stage.errors = 0;
     stage.failures = &.{};
     var kept: usize = 0;
-    for (stage.targets) |*target| {
+    for (stage.targets, 0..) |*target, index| {
         if (failed.contains(target.path)) {
-            try target.discard(io);
+            // Its handle is closed even when the file can't be deleted; the work folder goes anyway.
+            target.discard(io) catch {};
             continue;
         }
         stage.targets[kept] = target.*;
+        // The slot it moved from gives up its handle, so nothing closes it twice.
+        if (kept != index) target.state = .consumed;
         kept += 1;
     }
     if (kept == stage.targets.len) return;

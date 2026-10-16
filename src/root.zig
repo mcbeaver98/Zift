@@ -148,9 +148,13 @@ pub const PackageResult = package_apply.Result;
 /// asked through `request.prompter` (no: `error.Aborted`). Every file is built and checked
 /// against the package's file lists before anything changes: a game file that fails stops it
 /// with nothing changed, and a voice-pack file that fails is left as it was
-/// (`result.skipped_voice`). `README.txt` and `.Gale/` aren't installed. Refusals are explained
-/// on `request.out` (`error.Reported`); errors reading the package are `readPackages`' own.
-/// Everything returned is allocated with `allocator`.
+/// (`result.skipped_voice`). `README.txt` and `.Gale/` aren't installed. HPack's options: Back
+/// up saves the files the update replaces or deletes into `<name>_backup.tar.zst` in the game
+/// folder before the swap (`result.backups`), and afterwards come Clean (StreamingAssets), the
+/// check (`result.check_problems`) and Delete package (`result.deleted_packages`), whose
+/// problems are warnings on `request.out`, not errors. Refusals are explained on `request.out`
+/// (`error.Reported`); errors reading the package are `readPackages`' own. Everything returned
+/// is allocated with `allocator`.
 pub fn applyPackages(allocator: std.mem.Allocator, io: std.Io, request: PackageRequest) !PackageResult {
     return package_apply.apply(allocator, io, request);
 }
