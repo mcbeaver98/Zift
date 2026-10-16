@@ -122,7 +122,7 @@ fn applyWith(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest, ho
     for (0..summary.packages.len) |index| {
         run.applyPackage(index) catch |err| {
             // The packages before it stay applied.
-            if (index != 0) writeStopped(request.out, request.package_paths, index) catch {};
+            if (index != 0) writeStopped(request.out, request.package_paths, index, run.skipped_voice.list.items, run.backups.items) catch {};
             return err;
         };
         if (request.applied) |applied| applied.* = index + 1;
@@ -152,6 +152,7 @@ const Run = struct {
     /// The game's file lists before the first package (`package_read.listsBeforePackages`).
     game_lists: []const manifest_mod.MetadataFile,
     skipped_voice: PathSet = .{},
+    /// With Back up, one per package applied so far, in order.
     backups: std.ArrayList([]const u8) = .empty,
 
     /// Applies `packages[index]` to the game as the packages before it left it, with its own
@@ -203,13 +204,28 @@ const PathSet = struct {
     }
 };
 
-/// A package after the first failed or was refused; the ones before it stay applied.
-fn writeStopped(out: *std.Io.Writer, package_paths: []const []const u8, index: usize) !void {
+/// A package after the first failed or was refused; the ones before it stay applied. With them:
+/// the voice-pack files they left as they were (`skipped_voice`), and the backups they wrote
+/// (`backups`, one per package from the first, since Back up is on for all or none).
+fn writeStopped(
+    out: *std.Io.Writer,
+    package_paths: []const []const u8,
+    index: usize,
+    skipped_voice: []const []const u8,
+    backups: []const []const u8,
+) !void {
     try out.writeAll("The update stopped after ");
     try writeNames(out, package_paths[0..index], .package);
     try out.writeAll(". Still to apply: ");
     try writeNames(out, package_paths[index..], .package);
     try out.writeAll(".\n");
+    if (skipped_voice.len != 0) {
+        try out.writeAll("Voice-pack files left as they were:\n");
+        for (skipped_voice) |path| try out.print("  {s}\n", .{path});
+    }
+    for (backups, package_paths[0..backups.len]) |backup, path| {
+        try out.print("The files {s} replaced or deleted are backed up in {s}.\n", .{ std.fs.path.basename(path), backup });
+    }
     try out.flush();
 }
 
@@ -1718,4 +1734,61 @@ test "Delete package keeps the packages when the game doesn't report the new ver
     try std.testing.expect(!contains(output.written(), "Couldn't delete"));
     try std.testing.expect(contains(output.written(), "delta.tar.zst wasn't deleted: after the update the game reports CNBetaWin3.3.3, not CNBetaWin3.3.4, so the update may not have worked. Keep it until the game has been checked.\n"));
     _ = try std.Io.Dir.cwd().statFile(io, package_path, .{});
+}
+
+test "when a later package fails, what the earlier ones left and backed up is named" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{
+        .{ .path = "a", .data = "abcd" },
+        .{ .path = voice_path, .data = "voice" },
+    });
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    // Its voice patch fails to build, so the voice file is left as it was.
+    const first = try package_read.packagePath(a, root_path, "first", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{
+            .{ .path = "a", .old = "abcd", .new = "abXd" },
+            .{ .path = voice_path, .old = "voice", .new = "voice, newer" },
+        },
+        .voice = &.{voice_path},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    try lengthenPatch(a, io, root_path, first, .zip, voice_path ++ ".hdiff");
+    // Its pkg_version gives `a` another MD5: it stops before its swap.
+    const second = try package_read.packagePath(a, root_path, "second", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .patches = &.{.{ .path = "a", .old = "abXd", .new = "abXY" }},
+        .pkg_version = try package_read.manifestRow(a, "a", "abXZ"),
+        .version_info = "CNBetaWin3.3.5",
+    });
+
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    var applied: usize = 99;
+    try std.testing.expectError(error.Reported, apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .options = .{ .backup = true },
+        .applied = &applied,
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    }));
+    try std.testing.expectEqual(@as(usize, 1), applied);
+    try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expectEqualStrings("voice", try readGameFile(a, io, tmp.dir, voice_path));
+    const backup = try std.fs.path.join(a, &.{ game, "first_backup.tar.zst" });
+    _ = try std.Io.Dir.cwd().statFile(io, backup, .{});
+    // Right after the "stopped" line: the voice file the first package left, and its backup.
+    const expected = try std.fmt.allocPrint(a, "The update stopped after first.zip. Still to apply: second.tar.zst.\n" ++
+        "Voice-pack files left as they were:\n" ++
+        "  " ++ voice_path ++ "\n" ++
+        "The files first.zip replaced or deleted are backed up in {s}.\n", .{backup});
+    try std.testing.expect(contains(output.written(), expected));
 }
