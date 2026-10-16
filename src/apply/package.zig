@@ -6,8 +6,10 @@
 const std = @import("std");
 
 const archive = @import("archive.zig");
+const package_marker = @import("package_marker.zig");
 const package_read = @import("package_read.zig");
 const clean_mod = @import("../clean.zig");
+const interrupt = @import("../interrupt.zig");
 const manifest_mod = @import("../core/manifest.zig");
 const integrations = @import("../integrations.zig");
 const prompter_mod = @import("../prompter.zig");
@@ -42,8 +44,7 @@ pub const ApplyRequest = struct {
     out: *std.Io.Writer,
 };
 
-/// What happened besides the files the update wrote. `stopped_after_swap` and
-/// `finished_cut_short` keep their defaults until the steps they describe are added.
+/// What happened besides the files the update wrote.
 pub const Result = struct {
     /// Voice-pack files left as they were: those that didn't fit, and those that failed. Each
     /// is named once, however many packages left it.
@@ -75,30 +76,69 @@ pub const Result = struct {
 /// package (only when the game reports the version they lead to). The update is complete by
 /// then, so their problems are explained on `out` as warnings, not returned. Refusals are
 /// explained on `out` (`error.Reported`); errors reading the packages are `readPackages`' own.
-/// Everything returned is allocated with `allocator`.
+///
+/// While it works, the game folder holds a marker (`package_marker`). What an earlier apply
+/// left is dealt with first: a work folder a stop while building left is removed, and a swap a
+/// crash cut short is finished from its work folder (`finished_cut_short`) when the request
+/// gives the same packages in the same order (otherwise it's explained, `error.Reported`); the
+/// packages after it are then applied as usual. When none is left, nothing is asked and the
+/// steps afterwards run with `Options`' defaults. Ctrl+C during a swap lets it finish; then
+/// with packages still to apply `out` names them and it's `error.Interrupted`, and without,
+/// the steps afterwards are skipped (`stopped_after_swap`), as they are when Ctrl+C stops one
+/// of them. Everything returned is allocated with `allocator`.
 pub fn apply(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest) !Result {
     return applyWith(allocator, io, request, .{});
 }
 
 /// What tests swap; `apply` uses the defaults.
-const Hooks = struct {
+pub const Hooks = struct {
     free_space: *const fn (std.Io, []const u8) anyerror!?u64 = storage.available,
     /// Removes a package ("Delete package").
     delete_file: *const fn (std.Io, []const u8) anyerror!void = deleteFile,
+    /// Every swap stops as a crash would after that many files (`archive.PackageMode`).
+    crash_after_publish: ?usize = null,
+    /// Ctrl+C after that many files of every swap (`archive.PackageMode`).
+    stop_after_publish: ?usize = null,
 };
 
 fn deleteFile(io: std.Io, path: []const u8) anyerror!void {
     return std.Io.Dir.cwd().deleteFile(io, path);
 }
 
-fn applyWith(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest, hooks: Hooks) !Result {
+/// `apply` with test hooks (`zift.testing` uses it too).
+pub fn applyWith(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest, hooks: Hooks) !Result {
     if (request.applied) |applied| applied.* = 0;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
+    var result: Result = .{};
+
+    // A swap an earlier update left cut short is finished first.
+    const finished = try settleLeftover(scratch, io, request);
+    const first = if (finished) |marker| marker.current + 1 else 0;
+    if (finished != null) {
+        result.finished_cut_short = true;
+        if (request.applied) |applied| applied.* = first;
+        // Ctrl+C while it was finished.
+        if (interrupt.requested()) {
+            if (try stoppedAfterSwap(request.out, request.package_paths, first - 1, &.{}, &.{}, first)) return error.Interrupted;
+            try stopAfterSwap(request.out, .{}, &result);
+            return result;
+        }
+    }
+    // What's still to apply.
+    var rest = request;
+    rest.package_paths = request.package_paths[first..];
+    if (rest.package_paths.len == 0) {
+        // Finishing is what the game needs to work, so nothing is asked: the steps afterwards
+        // run with HPack's defaults (Clean on, no check, nothing deleted, so no version needed).
+        const installed = try integrations.detectIdentity(scratch, io, request.directory_path);
+        try afterwards(scratch, io, rest, .{}, if (installed) |value| value.software else null, "", hooks, &result);
+        return result;
+    }
 
     const summary = try package_read.read(scratch, io, .{
-        .paths = request.package_paths,
+        .paths = rest.package_paths,
         .directory = request.directory_path,
         .out = request.out,
     });
@@ -107,34 +147,136 @@ fn applyWith(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest, ho
     const software = if (installed) |value| value.software else null;
     // As `read` saw them: before the first package changes them.
     const game_lists = try package_read.listsBeforePackages(scratch, io, request.directory_path, software, summary.packages);
-    const options = request.options orelse try askOptions(scratch, request, summary, installed);
+    const options = request.options orelse try askOptions(scratch, rest, summary, installed);
 
     var run: Run = .{
         .allocator = allocator,
         .scratch = scratch,
         .io = io,
-        .request = request,
+        .request = rest,
         .hooks = hooks,
         .options = options,
         .packages = summary.packages,
+        .ids = if (finished) |marker| marker.packages else try packageIds(scratch, summary.packages),
+        .first = first,
         .game_lists = game_lists,
     };
     for (0..summary.packages.len) |index| {
+        const position = first + index;
         run.applyPackage(index) catch |err| {
             // The packages before it stay applied.
-            if (index != 0) writeStopped(request.out, request.package_paths, index, run.skipped_voice.list.items, run.backups.items) catch {};
+            if (position != 0) writeStopped(request.out, request.package_paths, position, run.skipped_voice.list.items, run.backups.items, first) catch {};
             return err;
         };
-        if (request.applied) |applied| applied.* = index + 1;
+        if (request.applied) |applied| applied.* = position + 1;
+        if (interrupt.requested()) {
+            // Ctrl+C during that swap: it finished, and nothing after it runs.
+            if (try stoppedAfterSwap(request.out, request.package_paths, position, run.skipped_voice.list.items, run.backups.items, first)) return error.Interrupted;
+            try stopAfterSwap(request.out, options, &result);
+            break;
+        }
     }
 
     // Every package has been applied.
-    var result: Result = .{};
-    try afterwards(scratch, io, request, options, software, summary.target_version, hooks, &result);
+    if (!result.stopped_after_swap) try afterwards(scratch, io, rest, options, software, summary.target_version, hooks, &result);
     result.skipped_voice = try copyPaths(allocator, run.skipped_voice.list.items);
     errdefer freePaths(allocator, result.skipped_voice);
     result.backups = try copyPaths(allocator, run.backups.items);
     return result;
+}
+
+/// The packages' file names and sizes, as the marker records them.
+fn packageIds(scratch: std.mem.Allocator, packages: []const package_read.Info) ![]const package_marker.PackageId {
+    const ids = try scratch.alloc(package_marker.PackageId, packages.len);
+    for (packages, ids) |info, *id| id.* = .{ .name = std.fs.path.basename(info.path), .size = info.size };
+    return ids;
+}
+
+/// What an earlier apply left in the game folder (`package_marker`). A stop while building left
+/// its work folder: it's removed, if it has a name Zift gives its work folders, and so is the
+/// marker. A crash cut a swap short: it's finished when `request` gives the same packages, in
+/// the same order (else explained, `error.Reported`), and the marker is returned. Null when
+/// there's no swap to finish.
+fn settleLeftover(scratch: std.mem.Allocator, io: std.Io, request: ApplyRequest) !?package_marker.Marker {
+    var dir = try std.Io.Dir.cwd().openDir(io, request.directory_path, .{});
+    defer dir.close(io);
+    const marker = (try package_marker.read(scratch, io, dir)) orelse return null;
+    const out = request.out;
+    switch (marker.phase) {
+        .building => {
+            if (package_marker.isWorkspaceName(marker.workspace) and try exists(io, dir, marker.workspace)) {
+                try dir.deleteTree(io, marker.workspace);
+                try out.print("Removed the work folder a stopped update left behind ({s}).\n", .{marker.workspace});
+                try out.flush();
+            }
+            package_marker.remove(io, dir);
+            return null;
+        },
+        .swapping => {
+            if (!try samePackages(io, request.package_paths, marker.packages)) {
+                try out.writeAll("The game's last update was cut short while swapping files from ");
+                for (marker.packages, 0..) |id, index| {
+                    if (index != 0) try out.writeAll(", ");
+                    try out.writeAll(id.name);
+                }
+                try out.writeAll(". Finish it with those same files.\n");
+                try out.flush();
+                return error.Reported;
+            }
+            try package_marker.finishSwap(scratch, io, dir, marker, out);
+            return marker;
+        },
+    }
+}
+
+fn exists(io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
+    _ = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => |e| return e,
+    };
+    return true;
+}
+
+/// Whether `paths` are the packages `ids` names: the same file names and sizes, in order.
+fn samePackages(io: std.Io, paths: []const []const u8, ids: []const package_marker.PackageId) !bool {
+    if (paths.len != ids.len) return false;
+    for (paths, ids) |path, id| {
+        if (!std.mem.eql(u8, std.fs.path.basename(path), id.name)) return false;
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.IsDir => return false,
+            else => |e| return e,
+        };
+        if (stat.kind != .file or stat.size != id.size) return false;
+    }
+    return true;
+}
+
+/// Ctrl+C during the swap of `package_paths[position]`, which finished. With packages still to
+/// apply, `out` names them, with what the packages applied so far left and backed up (as
+/// `writeStopped`), and it's true: the update stops there.
+fn stoppedAfterSwap(
+    out: *std.Io.Writer,
+    package_paths: []const []const u8,
+    position: usize,
+    skipped_voice: []const []const u8,
+    backups: []const []const u8,
+    first: usize,
+) !bool {
+    if (position + 1 == package_paths.len) return false;
+    try out.print("Stopped by Ctrl+C after {s} was applied. Still to apply: ", .{std.fs.path.basename(package_paths[position])});
+    try writeNames(out, package_paths[position + 1 ..], .package);
+    try out.writeAll(".\n");
+    try writeKept(out, skipped_voice, backups, package_paths[first..]);
+    return true;
+}
+
+/// Ctrl+C once every swap has finished: the update stands, and the steps after it are skipped
+/// (`stopped_after_swap`), or the rest of them when it came during one.
+fn stopAfterSwap(out: *std.Io.Writer, options: Options, result: *Result) !void {
+    result.stopped_after_swap = true;
+    if (!options.clean and options.check == .none and !options.delete_packages) return;
+    try out.writeAll("Stopped by Ctrl+C once the update was applied: the steps after it were skipped or stopped. The update itself is complete.\n");
+    try out.flush();
 }
 
 /// One request's packages, applied in order.
@@ -149,6 +291,11 @@ const Run = struct {
     options: Options,
     /// `package_read.read`'s, in the order they apply.
     packages: []const package_read.Info,
+    /// Every package of the request, for the marker: `packages`, after any whose cut-short
+    /// swap was finished first.
+    ids: []const package_marker.PackageId,
+    /// Where `packages` start in `ids`.
+    first: usize,
     /// The game's file lists before the first package (`package_read.listsBeforePackages`).
     game_lists: []const manifest_mod.MetadataFile,
     skipped_voice: PathSet = .{},
@@ -183,6 +330,10 @@ const Run = struct {
                 .leave = &leave,
                 .skipped_voice = &skipped_voice,
                 .backup_path = backup_path,
+                .ids = run.ids,
+                .current = run.first + index,
+                .crash_after_publish = run.hooks.crash_after_publish,
+                .stop_after_publish = run.hooks.stop_after_publish,
             },
         }, run.request.out);
         for (skipped_voice.items) |path| try run.skipped_voice.add(run.scratch, path);
@@ -204,26 +355,34 @@ const PathSet = struct {
     }
 };
 
-/// A package after the first failed or was refused; the ones before it stay applied. With them:
-/// the voice-pack files they left as they were (`skipped_voice`), and the backups they wrote
-/// (`backups`, one per package from the first, since Back up is on for all or none).
+/// A package after the first (`package_paths[index]`) failed or was refused; the ones before it
+/// stay applied. With them: the voice-pack files they left as they were (`skipped_voice`), and
+/// the backups they wrote (`backups`, one per package from `package_paths[first]`: one whose
+/// cut-short swap was finished first wrote none here).
 fn writeStopped(
     out: *std.Io.Writer,
     package_paths: []const []const u8,
     index: usize,
     skipped_voice: []const []const u8,
     backups: []const []const u8,
+    first: usize,
 ) !void {
     try out.writeAll("The update stopped after ");
     try writeNames(out, package_paths[0..index], .package);
     try out.writeAll(". Still to apply: ");
     try writeNames(out, package_paths[index..], .package);
     try out.writeAll(".\n");
+    try writeKept(out, skipped_voice, backups, package_paths[first..]);
+}
+
+/// What the packages applied so far left as they were, and the backups they wrote:
+/// `backups[i]` belongs to `backed_up[i]`, since Back up is on for all or none.
+fn writeKept(out: *std.Io.Writer, skipped_voice: []const []const u8, backups: []const []const u8, backed_up: []const []const u8) !void {
     if (skipped_voice.len != 0) {
         try out.writeAll("Voice-pack files left as they were:\n");
         for (skipped_voice) |path| try out.print("  {s}\n", .{path});
     }
-    for (backups, package_paths[0..backups.len]) |backup, path| {
+    for (backups, backed_up[0..backups.len]) |backup, path| {
         try out.print("The files {s} replaced or deleted are backed up in {s}.\n", .{ std.fs.path.basename(path), backup });
     }
     try out.flush();
@@ -252,8 +411,8 @@ fn backupPath(allocator: std.mem.Allocator, directory_path: []const u8, package_
 
 /// HPack's steps once every package is applied: Clean, the check, then Delete package, once
 /// the game reports `target_version`. The update is complete by now, so none of them fails it:
-/// each explains its problems on `out` as warnings. (Ctrl+C still stops them with
-/// `error.Interrupted`.)
+/// each explains its problems on `out` as warnings, and Ctrl+C during one skips the rest
+/// (`stopped_after_swap`) instead of returning `error.Interrupted`.
 fn afterwards(
     scratch: std.mem.Allocator,
     io: std.Io,
@@ -268,7 +427,8 @@ fn afterwards(
     if (options.clean) {
         // Normal scope (StreamingAssets), without asking, listing each file it removes.
         clean_mod.run(scratch, io, request.directory_path, false, true, false, true, request.prompter, out) catch |err| switch (err) {
-            error.Interrupted, error.Canceled, error.OutOfMemory => return err,
+            error.Interrupted => return stopAfterSwap(out, options, result),
+            error.Canceled, error.OutOfMemory => return err,
             // Explained already: what Clean's own size check found, or a file it couldn't remove.
             error.CompletedWithErrors => {},
             else => try warnUnfinished(out, "Clean", err),
@@ -276,15 +436,20 @@ fn afterwards(
     }
     if (options.check != .none) {
         result.check_problems = checkFiles(scratch, io, request.directory_path, software, options.check, out) catch |err| switch (err) {
-            error.Interrupted, error.Canceled, error.OutOfMemory => return err,
+            error.Interrupted => return stopAfterSwap(out, options, result),
+            error.Canceled, error.OutOfMemory => return err,
             else => blk: {
                 try warnUnfinished(out, "The check", err);
                 break :blk 0;
             },
         };
     }
-    if (options.delete_packages and try reportsVersion(scratch, io, request, target_version))
-        result.deleted_packages = try deletePackages(io, request.package_paths, hooks, out);
+    if (options.delete_packages) {
+        // Ctrl+C the steps before it didn't notice.
+        if (interrupt.requested()) return stopAfterSwap(out, options, result);
+        if (try reportsVersion(scratch, io, request, target_version))
+            result.deleted_packages = try deletePackages(io, request.package_paths, hooks, out);
+    }
 }
 
 /// Whether the game now reports `target`, the version the packages lead to. Delete package
@@ -517,7 +682,8 @@ fn packageStem(name: []const u8) []const u8 {
     return name;
 }
 
-const zift_testing = @import("../root.zig").testing;
+const zift_root = @import("../root.zig");
+const zift_testing = zift_root.testing;
 
 /// Answers from `script`, and keeps what was asked (each list as it was shown).
 const Recorder = struct {
@@ -1791,4 +1957,303 @@ test "when a later package fails, what the earlier ones left and backed up is na
         "  " ++ voice_path ++ "\n" ++
         "The files first.zip replaced or deleted are backed up in {s}.\n", .{backup});
     try std.testing.expect(contains(output.written(), expected));
+}
+
+/// The game folder's package marker, or null.
+fn readMarker(a: std.mem.Allocator, io: std.Io, game: []const u8) !?package_marker.Marker {
+    var dir = try std.Io.Dir.cwd().openDir(io, game, .{});
+    defer dir.close(io);
+    return package_marker.read(a, io, dir);
+}
+
+/// Keeps what's written, and raises the stop flag, as Ctrl+C would, once `trigger` has been
+/// written: to stop a step that has no test hook part-way.
+const StopWhen = struct {
+    seen: std.Io.Writer.Allocating,
+    trigger: []const u8,
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    fn init(a: std.mem.Allocator, trigger: []const u8) StopWhen {
+        return .{ .seen = .init(a), .trigger = trigger };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *StopWhen = @alignCast(@fieldParentPtr("writer", w));
+        var written: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.seen.writer.writeAll(bytes);
+            written += bytes.len;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| try self.seen.writer.writeAll(pattern);
+        written += pattern.len * splat;
+        if (contains(self.seen.written(), self.trigger)) interrupt.request();
+        return written;
+    }
+};
+
+test "a work folder left by a stop while building is removed at the next apply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    for ([_][]const u8{ ".zift-work-7", "save-data" }) |workspace| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_path = try package_read.testRoot(a, &tmp.sub_path);
+        const left = try std.fmt.allocPrint(a, "{s}/staged/a", .{workspace});
+        try package_read.writeGame(a, io, tmp.dir, &.{
+            .{ .path = "a", .data = "abcd" },
+            .{ .path = left, .data = "half built" },
+        });
+        const game = try std.fs.path.join(a, &.{ root_path, "game" });
+        const package_path = try package_read.packagePath(a, root_path, "delta", .tar_zstd);
+        try zift_testing.writeHdiffPackage(a, io, package_path, .{
+            .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+            .version_info = "CNBetaWin3.3.4",
+        });
+        {
+            var dir = try tmp.dir.openDir(io, "game", .{});
+            defer dir.close(io);
+            try package_marker.write(a, io, dir, .{
+                .phase = .building,
+                .workspace = workspace,
+                .packages = &.{.{ .name = "delta.tar.zst", .size = 1 }},
+                .current = 0,
+            });
+        }
+
+        var none: prompter_mod.Scripted = .{ .answers = &.{} };
+        var output: std.Io.Writer.Allocating = .init(a);
+        _ = try apply(a, io, .{
+            .package_paths = &.{package_path},
+            .directory_path = game,
+            .options = .{},
+            .prompter = none.prompter(),
+            .out = &output.writer,
+        });
+        try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
+        try std.testing.expect(try readMarker(a, io, game) == null);
+        if (std.mem.eql(u8, workspace, ".zift-work-7")) {
+            try std.testing.expect(contains(output.written(), "Removed the work folder a stopped update left behind (.zift-work-7).\n"));
+            try expectNoWorkFolder(io, tmp.dir, "game");
+        } else {
+            // Not a name Zift gives its work folders: left alone.
+            try std.testing.expectEqualStrings("half built", try readGameFile(a, io, tmp.dir, left));
+            try std.testing.expect(!contains(output.written(), "Removed the work folder"));
+        }
+    }
+}
+
+test "Ctrl+C during the swap lets it finish and skips the steps after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    defer interrupt.reset();
+    const stale = "ZenlessZoneZeroBeta_Data/StreamingAssets/stale.blk";
+    // Ctrl+C during the swap, after its first file; then during Clean.
+    for ([_]bool{ false, true }) |during_clean| {
+        interrupt.reset();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_path = try package_read.testRoot(a, &tmp.sub_path);
+        try package_read.writeGame(a, io, tmp.dir, &.{
+            .{ .path = "a", .data = "abcd" },
+            .{ .path = "old.txt", .data = "remove me" },
+            .{ .path = stale, .data = "stale" },
+        });
+        const game = try std.fs.path.join(a, &.{ root_path, "game" });
+        const package_path = try package_read.packagePath(a, root_path, "delta", .tar_zstd);
+        try zift_testing.writeHdiffPackage(a, io, package_path, .{
+            .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+            .files = &.{ .{ .path = "dir/new.txt", .data = "new" }, reports("CNBetaWin3.3.4") },
+            .deletions = &.{"old.txt"},
+            .version_info = "CNBetaWin3.3.4",
+        });
+
+        var stopper: StopWhen = .init(a, if (during_clean) "Scanning" else "never written");
+        var none: prompter_mod.Scripted = .{ .answers = &.{} };
+        const result = try applyWith(a, io, .{
+            .package_paths = &.{package_path},
+            .directory_path = game,
+            // Every step after the swap is on.
+            .options = .{ .clean = true, .check = .basic, .delete_packages = true },
+            .prompter = none.prompter(),
+            .out = &stopper.writer,
+        }, .{ .stop_after_publish = if (during_clean) null else 1 });
+        const output = stopper.seen.written();
+        try std.testing.expect(result.stopped_after_swap);
+        // The swap finished: every file is new.
+        try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
+        try std.testing.expectEqualStrings("new", try readGameFile(a, io, tmp.dir, "dir/new.txt"));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/old.txt", .{}));
+        // What came after it was skipped: Clean (or the rest of it), the check and Delete package.
+        try std.testing.expectEqualStrings("stale", try readGameFile(a, io, tmp.dir, stale));
+        try std.testing.expect(!contains(output, "Checking files"));
+        try std.testing.expectEqual(@as(usize, 0), result.deleted_packages);
+        _ = try std.Io.Dir.cwd().statFile(io, package_path, .{});
+        try std.testing.expect(contains(output, "Stopped by Ctrl+C once the update was applied: the steps after it were skipped or stopped. The update itself is complete.\n"));
+        try std.testing.expect(try readMarker(a, io, game) == null);
+        try expectNoWorkFolder(io, tmp.dir, "game");
+    }
+}
+
+test "Ctrl+C during a swap with packages left stops after that package" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    defer interrupt.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const first = try package_read.packagePath(a, root_path, "first", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .files = &.{.{ .path = "new.txt", .data = "new" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const second = try package_read.packagePath(a, root_path, "second", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .patches = &.{.{ .path = "a", .old = "abXd", .new = "abXY" }},
+        .files = &.{reports("CNBetaWin3.3.5")},
+        .version_info = "CNBetaWin3.3.5",
+    });
+
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    var applied: usize = 99;
+    try std.testing.expectError(error.Interrupted, applyWith(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .options = .{ .delete_packages = true },
+        .applied = &applied,
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    }, .{ .stop_after_publish = 1 }));
+    // The first package's swap finished; the second wasn't started.
+    try std.testing.expectEqual(@as(usize, 1), applied);
+    try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expectEqualStrings("new", try readGameFile(a, io, tmp.dir, "new.txt"));
+    try std.testing.expect(contains(output.written(), "Stopped by Ctrl+C after first.zip was applied. Still to apply: second.tar.zst.\n"));
+    _ = try std.Io.Dir.cwd().statFile(io, first, .{});
+    _ = try std.Io.Dir.cwd().statFile(io, second, .{});
+    try std.testing.expect(try readMarker(a, io, game) == null);
+    try expectNoWorkFolder(io, tmp.dir, "game");
+}
+
+test "Ctrl+C while building changes nothing and leaves no work folder or marker" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    defer interrupt.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const package_path = try package_read.packagePath(a, root_path, "delta", .zip);
+    try zift_testing.writeHdiffPackage(a, io, package_path, .{
+        .format = .zip,
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .files = &.{.{ .path = "new.txt", .data = "new" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const before = try package_read.snapshot(a, io, tmp.dir, "game");
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+
+    // Before it starts.
+    zift_root.requestStop();
+    var output: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectError(error.Interrupted, apply(a, io, .{
+        .package_paths = &.{package_path},
+        .directory_path = game,
+        .options = .{},
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    }));
+    try std.testing.expectEqualStrings(before, try package_read.snapshot(a, io, tmp.dir, "game"));
+
+    // While staging, once the work folder and the marker are there.
+    zift_root.clearStop();
+    var stopper: StopWhen = .init(a, "Staging");
+    try std.testing.expectError(error.Interrupted, apply(a, io, .{
+        .package_paths = &.{package_path},
+        .directory_path = game,
+        .options = .{},
+        .prompter = none.prompter(),
+        .out = &stopper.writer,
+    }));
+    try std.testing.expect(contains(stopper.seen.written(), "Staging"));
+    try std.testing.expectEqualStrings(before, try package_read.snapshot(a, io, tmp.dir, "game"));
+}
+
+test "finishing a cut-short swap goes on with the packages after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const first = try package_read.packagePath(a, root_path, "first", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .files = &.{ .{ .path = "new.txt", .data = "new" }, reports("CNBetaWin3.3.4") },
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const second = try package_read.packagePath(a, root_path, "second", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .patches = &.{.{ .path = "a", .old = "abXd", .new = "abXY" }},
+        .files = &.{reports("CNBetaWin3.3.5")},
+        .version_info = "CNBetaWin3.3.5",
+    });
+
+    // Cut short during the first package's swap, after its first file.
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectError(error.SimulatedCrash, applyWith(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .options = .{},
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    }, .{ .crash_after_publish = 1 }));
+    const marker = (try readMarker(a, io, game)).?;
+    try std.testing.expectEqual(package_marker.Phase.swapping, marker.phase);
+    try std.testing.expectEqual(@as(usize, 0), marker.current);
+
+    // The first is finished from its work folder; the menu is for the one still to apply.
+    var recorder: Recorder = .{ .arena = a, .script = .{ .answers = &.{
+        .{ .toggles = &.{ false, false, true } },
+        .{ .choose = 0 },
+        .{ .yes_no = true },
+    } } };
+    var applied: usize = 99;
+    output.clearRetainingCapacity();
+    const result = try apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .applied = &applied,
+        .prompter = recorder.prompter(),
+        .out = &output.writer,
+    });
+    try std.testing.expect(result.finished_cut_short);
+    try std.testing.expect(contains(output.written(), "Finishing the update that was cut short while swapping files.\n"));
+    try std.testing.expect(recorder.script.finished());
+    try std.testing.expectEqual(@as(usize, 1), recorder.toggles_asked);
+    try std.testing.expectEqualStrings("Before updating the game CNBetaWin3.3.4 -> CNBetaWin3.3.5\nwith second.tar.zst:", recorder.toggles_title);
+    try std.testing.expectEqual(@as(usize, 2), applied);
+    try std.testing.expectEqualStrings("abXY", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expectEqualStrings("new", try readGameFile(a, io, tmp.dir, "new.txt"));
+    try std.testing.expect(try readMarker(a, io, game) == null);
+    try expectNoWorkFolder(io, tmp.dir, "game");
 }

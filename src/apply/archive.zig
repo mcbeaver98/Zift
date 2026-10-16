@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const activity = @import("../activity.zig");
 const integrity_run = @import("integrity_run.zig");
 const package_backup = @import("package_backup.zig");
+const package_marker = @import("package_marker.zig");
 const package_read = @import("package_read.zig");
 const clean = @import("../clean.zig");
 const delta = @import("../delta.zig");
@@ -46,7 +47,12 @@ pub const Options = struct {
 ///   build or check stops the update before the swap, with nothing changed (`error.Reported`);
 ///   a voice file that fails is left as it was and isn't swapped in;
 /// - too little free space is refused without offering `-f`;
-/// - with `backup_path`, the files the swap replaces or deletes are backed up right before it.
+/// - with `backup_path`, the files the swap replaces or deletes are backed up right before it;
+/// - the game folder holds a marker (`package_marker`) while it works: `building` once the work
+///   folder is made, then `swapping`, with the swap's plan, right before the swap. It's removed
+///   after the work folder, and on every error, so only a crash leaves it;
+/// - Ctrl+C before the swap stops it with nothing changed (`error.Interrupted`); once the swap
+///   has started, it finishes, and `package.zig` notices the stop afterwards.
 pub const PackageMode = struct {
     /// Every path the package's manifests list only in an Audio_*_pkg_version.
     voice_paths: *const std.StringHashMapUnmanaged(void),
@@ -58,6 +64,15 @@ pub const PackageMode = struct {
     /// deletes and its file lists (`package_backup.write`). Its size counts in the free-space
     /// check. A backup that can't be written stops the update with nothing changed.
     backup_path: ?[]const u8 = null,
+    /// Every package of the request, in order, for the marker.
+    ids: []const package_marker.PackageId,
+    /// Index into `ids` of this package.
+    current: usize,
+    /// Tests only: after that many files are swapped in, `error.SimulatedCrash`, leaving what a
+    /// crash would: no rollback, no cleanup, and the marker kept.
+    crash_after_publish: ?usize = null,
+    /// Tests only: after that many files are swapped in, the stop flag is raised, as Ctrl+C would.
+    stop_after_publish: ?usize = null,
 };
 
 /// Whether package mode leaves out the entry `entry_path` (whose patch target, if it's a
@@ -1157,6 +1172,51 @@ fn backUpPackageStage(allocator: std.mem.Allocator, io: std.Io, directory_path: 
     try progress.finish();
 }
 
+/// Package mode's `building` marker, once the work folder `workspace` is made in `directory`.
+fn markPackageWork(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, mode: PackageMode, workspace: []const u8) !void {
+    try package_marker.write(allocator, io, directory, .{
+        .phase = .building,
+        .workspace = workspace,
+        .packages = mode.ids,
+        .current = mode.current,
+    });
+}
+
+/// Package mode, right before the swap. A Ctrl+C that came while building stops it here, with
+/// nothing changed. Otherwise the marker turns `swapping` and records the swap's plan, so a
+/// swap a crash cuts short can be finished without the package (`package_marker.finishSwap`).
+fn markPackageSwap(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, mode: PackageMode, workspace: []const u8, stage: *const Stage) !void {
+    try interrupt.check();
+    const outputs = try allocator.alloc(package_marker.Output, stage.targets.len);
+    for (stage.targets, outputs) |target, *output| output.* = .{
+        .path = target.path,
+        .work = target.work_rel,
+        .size = target.size,
+        .md5 = std.fmt.bytesToHex(target.md5, .lower),
+    };
+    try package_marker.write(allocator, io, directory, .{
+        .phase = .swapping,
+        .workspace = workspace,
+        .packages = mode.ids,
+        .current = mode.current,
+        .outputs = outputs,
+        .removals = stage.removals,
+    });
+}
+
+/// A step of the swap's progress. In package mode (`through_stop`) Ctrl+C doesn't stop the
+/// swap: its `error.Interrupted` is let go, and the stop flag stays raised for `package.zig`.
+fn swapProgress(through_stop: bool, step: anyerror!void) !void {
+    step catch |err| if (!through_stop or err != error.Interrupted) return err;
+}
+
+/// Tests only: `PackageMode`'s hooks, once `published` files are swapped in.
+fn afterPublish(mode: ?PackageMode, published: usize) !void {
+    const value = mode orelse return;
+    if (value.stop_after_publish == published) interrupt.request();
+    if (value.crash_after_publish == published) return error.SimulatedCrash;
+}
+
 fn applyStandardZip(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1203,8 +1263,16 @@ fn applyStandardZip(
     try standardPreflight(io, archive_size, delta_path, directory_path, options, controls.method, target_paths.len, controls.removals.len, identity, controls.source_identity, space.required +| backup_size, out);
     try out.flush();
 
+    // Package mode's marker goes after the work folder; a (test) crash keeps both.
+    var marked = false;
+    var crashed = false;
+    defer if (marked and !crashed) package_marker.remove(io, preflight_directory);
     var workspace = transaction.Workspace.create(allocator, io, preflight_directory, path_layout.representability_paths) catch |err| return reportApplyError(out, delta_path, directory_path, err);
-    defer cleanupArchiveWorkspace(io, preflight_directory, &workspace);
+    defer if (crashed) workspace.abandon() else cleanupArchiveWorkspace(io, preflight_directory, &workspace);
+    if (options.package) |mode| {
+        marked = true;
+        markPackageWork(allocator, io, preflight_directory, mode, workspace.name) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    }
     workspace.ensureDirectory("staged") catch |err| return reportApplyError(out, delta_path, directory_path, err);
     workspace.ensureDirectory("diffs") catch |err| return reportApplyError(out, delta_path, directory_path, err);
     var stage = stageStandardZip(allocator, io, reader, archive, controls, package, options.package, space.sources, target_paths.len, directory_path, &workspace, &preflight_directory, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
@@ -1215,7 +1283,11 @@ fn applyStandardZip(
     if (options.package) |mode| settlePackageStage(allocator, io, preflight_directory, mode, &stage, package, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     if (options.package) |mode| if (mode.backup_path) |backup_path| try backUpPackageStage(allocator, io, directory_path, backup_path, &stage, out);
     mutations.validateBindings(preflight_directory) catch |err| return reportApplyError(out, delta_path, directory_path, err);
-    commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    if (options.package) |mode| markPackageSwap(allocator, io, preflight_directory, mode, workspace.name, &stage) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, options.package, out) catch |err| {
+        if (err == error.SimulatedCrash) crashed = true;
+        return reportApplyError(out, delta_path, directory_path, err);
+    };
     try out.writeByte('\n');
     if (had_errors or stage.errors != 0) return error.CompletedWithErrors;
 }
@@ -1904,8 +1976,16 @@ fn applyStandardTar(
     try standardPreflight(io, archive_size, delta_path, directory_path, options, scan.controls.method, target_paths.len, scan.controls.removals.len, scan.identity, scan.controls.source_identity, space.required +| backup_size, out);
     try out.flush();
 
+    // Package mode's marker goes after the work folder; a (test) crash keeps both.
+    var marked = false;
+    var crashed = false;
+    defer if (marked and !crashed) package_marker.remove(io, preflight_directory);
     var workspace = transaction.Workspace.create(allocator, io, preflight_directory, path_layout.representability_paths) catch |err| return reportApplyError(out, delta_path, directory_path, err);
-    defer cleanupArchiveWorkspace(io, preflight_directory, &workspace);
+    defer if (crashed) workspace.abandon() else cleanupArchiveWorkspace(io, preflight_directory, &workspace);
+    if (options.package) |mode| {
+        marked = true;
+        markPackageWork(allocator, io, preflight_directory, mode, workspace.name) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    }
     workspace.ensureDirectory("staged") catch |err| return reportApplyError(out, delta_path, directory_path, err);
     workspace.ensureDirectory("diffs") catch |err| return reportApplyError(out, delta_path, directory_path, err);
 
@@ -1917,7 +1997,11 @@ fn applyStandardTar(
     if (options.package) |mode| settlePackageStage(allocator, io, preflight_directory, mode, &stage, scan.package, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     if (options.package) |mode| if (mode.backup_path) |backup_path| try backUpPackageStage(allocator, io, directory_path, backup_path, &stage, out);
     mutations.validateBindings(preflight_directory) catch |err| return reportApplyError(out, delta_path, directory_path, err);
-    commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    if (options.package) |mode| markPackageSwap(allocator, io, preflight_directory, mode, workspace.name, &stage) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, options.package, out) catch |err| {
+        if (err == error.SimulatedCrash) crashed = true;
+        return reportApplyError(out, delta_path, directory_path, err);
+    };
     try out.writeByte('\n');
     if (had_errors or stage.errors != 0) return error.CompletedWithErrors;
 }
@@ -2600,6 +2684,8 @@ fn commitStage(
     directory: *std.Io.Dir,
     stage: *Stage,
     mutations: *transaction.MutationSet,
+    /// Package mode: Ctrl+C doesn't stop the swap, and the test hooks.
+    mode: ?PackageMode,
     out: *std.Io.Writer,
 ) !void {
     const removals = try mutations.listedRemovalEntries(allocator, io, directory.*);
@@ -2613,7 +2699,14 @@ fn commitStage(
         mutations,
     );
     defer commit.deinit();
-    commitStageChanges(io, stage, removals, out, &commit) catch |err| return rollbackStage(&commit, err, out);
+    commitStageChanges(io, stage, removals, mode, out, &commit) catch |err| {
+        // Tests only: a crash puts nothing back.
+        if (err == error.SimulatedCrash) {
+            commit.abandon();
+            return err;
+        }
+        return rollbackStage(&commit, err, out);
+    };
     commit.finish() catch |err| return rollbackStage(&commit, err, out);
 }
 
@@ -2627,26 +2720,28 @@ fn rollbackStage(commit: *transaction.Commit, original_error: anyerror, out: *st
     return original_error;
 }
 
-fn commitStageChanges(io: std.Io, stage: *Stage, removals: []const clean.Extra, out: *std.Io.Writer, commit: *transaction.Commit) !void {
+fn commitStageChanges(io: std.Io, stage: *Stage, removals: []const clean.Extra, mode: ?PackageMode, out: *std.Io.Writer, commit: *transaction.Commit) !void {
+    const through_stop = mode != null;
     var operation: ui.Operation = .{ .io = io, .writer = out };
     defer operation.stop();
     var applying: ui.Progress = .{ .io = io, .writer = out, .label = "Applying", .total_files = stage.targets.len, .operation = &operation };
-    try applying.start();
+    try swapProgress(through_stop, applying.start());
     errdefer applying.abort();
     for (0..stage.targets.len) |guard_index| {
         try commit.publish(guard_index);
-        try applying.finishFile();
+        try afterPublish(mode, guard_index + 1);
+        try swapProgress(through_stop, applying.finishFile());
     }
     try applying.finish();
 
     if (removals.len != 0) {
         var cleaning: ui.Progress = .{ .io = io, .writer = out, .label = "Cleaning", .total_files = removals.len, .total_bytes = transaction.extrasSize(removals), .operation = &operation };
-        try cleaning.start();
+        try swapProgress(through_stop, cleaning.start());
         errdefer cleaning.abort();
         for (removals) |extra| {
             try commit.remove(extra.path);
-            try cleaning.addBytes(extra.size);
-            try cleaning.finishFile();
+            try swapProgress(through_stop, cleaning.addBytes(extra.size));
+            try swapProgress(through_stop, cleaning.finishFile());
         }
         try cleaning.finish();
     }

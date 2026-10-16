@@ -164,6 +164,18 @@ pub const Workspace = struct {
         }
     }
 
+    /// Tests only: lets go of the work folder as a crash would, closing its handles and
+    /// deleting nothing, then frees what `deinit` frees.
+    pub fn abandon(self: *Workspace) void {
+        for (self.directories.items) |*owned| {
+            if (owned.handle) |directory| directory.close(self.io);
+            owned.handle = null;
+        }
+        if (self.root) |root| root.close(self.io);
+        self.root = null;
+        self.deinit();
+    }
+
     pub fn deinit(self: *Workspace) void {
         self.cleanup();
         self.directory_index.deinit(self.allocator);
@@ -878,6 +890,23 @@ pub const Commit = struct {
             return error.RollbackConflict;
         };
         self.closePublishedGuards();
+    }
+
+    /// Tests only: lets go of the swap as a crash would, part-way: every handle is closed, and
+    /// nothing is put back or deleted. The files swapped in stay in the game, the rest stay
+    /// built in the work folder, and the originals stay in its `backups`. `deinit` still frees.
+    pub fn abandon(self: *Commit) void {
+        for (self.outputs) |*output| {
+            switch (output.state) {
+                .staged => |file| file.close(self.io),
+                .published => |publication| publication.file.close(self.io),
+                .consumed => {},
+            }
+            output.state = .consumed;
+        }
+        self.closeCreatedDirectories();
+        self.closeRetainedDirectories();
+        self.closeBackupGuards();
     }
 
     pub fn finish(self: *Commit) !void {

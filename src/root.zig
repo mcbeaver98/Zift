@@ -11,6 +11,7 @@ const extract_mod = @import("extract.zig");
 const integrations = @import("integrations.zig");
 const interrupt = @import("interrupt.zig");
 const package_apply = @import("apply/package.zig");
+const package_marker = @import("apply/package_marker.zig");
 const package_read = @import("apply/package_read.zig");
 const prompter = @import("prompter.zig");
 const reasons = @import("reasons.zig");
@@ -157,21 +158,44 @@ pub const PackageResult = package_apply.Result;
 /// and Delete package (`result.deleted_packages`, only when the game reports the new version),
 /// whose problems are warnings on `request.out`, not errors. Refusals are explained on
 /// `request.out` (`error.Reported`); errors reading the packages are `readPackages`' own.
-/// Everything returned is allocated with `allocator`.
+/// A swap a crash or power cut left cut short (`unfinishedUpdateKind` says `.package`) is
+/// finished first, from its work folder, when the same packages are given in the same order
+/// (`result.finished_cut_short`); the packages after it are then applied as usual, and when
+/// none is left nothing is asked and the steps afterwards run with `PackageOptions`' defaults.
+/// Ctrl+C during a swap lets it finish: with packages still to apply it then stops
+/// (`error.Interrupted`, naming them), and otherwise the steps afterwards are skipped
+/// (`result.stopped_after_swap`), as they are when Ctrl+C stops one of them; the update stands
+/// either way. Everything returned is allocated with `allocator`.
 pub fn applyPackages(allocator: std.mem.Allocator, io: std.Io, request: PackageRequest) !PackageResult {
     return package_apply.apply(allocator, io, request);
 }
 
-/// Whether a `.ziff` update of `directory` was stopped part-way (Ctrl+C, an error, or a
-/// crash), leaving some files updated and some not. `applyDelta` with the same `.ziff`
-/// finishes it.
-pub fn unfinishedUpdate(io: std.Io, directory: []const u8) !bool {
+pub const UnfinishedKind = enum { ziff, package };
+
+/// Which kind of update of `directory` was stopped part-way, leaving some files updated and
+/// some not, or null when none was:
+/// - `.ziff`: a `.ziff` update stopped by Ctrl+C, an error or a crash. `applyDelta` with the
+///   same `.ziff` finishes it.
+/// - `.package`: an hdiff package's swap cut short by a crash or power cut. `applyPackages`
+///   with the same packages, in the same order, finishes it.
+/// `error.InvalidPackageMarker` when the record of a package update in progress can't be read.
+pub fn unfinishedUpdateKind(io: std.Io, directory: []const u8) !?UnfinishedKind {
     var dir = std.Io.Dir.cwd().openDir(io, directory, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
+        error.FileNotFound => return null,
         else => |e| return e,
     };
     defer dir.close(io);
-    return @import("apply/inplace.zig").unfinished(io, dir);
+    if (try @import("apply/inplace.zig").unfinished(io, dir)) return .ziff;
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const marker = (try package_marker.read(arena.allocator(), io, dir)) orelse return null;
+    // A stop while building changed nothing in the game; the next apply removes what it left.
+    return if (marker.phase == .swapping) .package else null;
+}
+
+/// Whether an update of `directory` was stopped part-way, of either kind (`unfinishedUpdateKind`).
+pub fn unfinishedUpdate(io: std.Io, directory: []const u8) !bool {
+    return (try unfinishedUpdateKind(io, directory)) != null;
 }
 
 pub const ArchiveKind = extract_mod.Kind;
@@ -303,6 +327,25 @@ pub const testing = struct {
         if (inplace.run(arena.allocator(), io, package, &opened, install, .{ .event = Stop.event })) |_| {
             return error.UpdateNotStopped;
         } else |err| if (err != error.Interrupted) return err;
+    }
+
+    /// Applies the package at `package_path` and stops it as a crash would, after the first
+    /// file is swapped in: a cut-short swap that `applyPackages` with the same package finishes.
+    /// HPack's options are the defaults, and nothing is asked.
+    pub fn stopPackageSwapPartWay(allocator: std.mem.Allocator, io: std.Io, package_path: []const u8, directory: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var none: prompter.Scripted = .{ .answers = &.{} };
+        var output: std.Io.Writer.Discarding = .init(&.{});
+        if (package_apply.applyWith(arena.allocator(), io, .{
+            .package_paths = &.{package_path},
+            .directory_path = directory,
+            .options = .{},
+            .prompter = none.prompter(),
+            .out = &output.writer,
+        }, .{ .crash_after_publish = 1 })) |_| {
+            return error.UpdateNotStopped;
+        } else |err| if (err != error.SimulatedCrash) return err;
     }
 
     /// A game file the package updates with an HDIFF13 patch.
@@ -584,6 +627,96 @@ test "an update stopped part-way is unfinished until the same .ziff finishes it"
     try applyDelta(allocator, io, .{ .delta_path = ziff_path, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
     try std.testing.expect(!try unfinishedUpdate(io, game));
     try std.testing.expectEqualStrings("CNBetaWin3.3.4", (try detectIdentity(allocator, io, game)).?.version);
+}
+
+test "a stopped .ziff update still reads as .ziff" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try package_read.writeGame(allocator, io, tmp.dir, &.{});
+    const root = try package_read.testRoot(allocator, &tmp.sub_path);
+    const game = try std.fs.path.join(allocator, &.{ root, "game" });
+    const ziff_path = try std.fs.path.join(allocator, &.{ root, "update.ziff" });
+    try testing.writeZiff(allocator, io, ziff_path, .{
+        .source_version = "CNBetaWin3.3.3",
+        .target_version = "CNBetaWin3.3.4",
+        .files = &.{.{ .path = "ZenlessZoneZeroBeta_Data/resources.assets", .data = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.4\"}" }},
+    });
+    try std.testing.expectEqual(@as(?UnfinishedKind, null), try unfinishedUpdateKind(io, game));
+    try testing.stopUpdatePartWay(allocator, io, ziff_path, game);
+    try std.testing.expectEqual(@as(?UnfinishedKind, .ziff), try unfinishedUpdateKind(io, game));
+}
+
+test "a package swap cut short is unfinished until the same package finishes it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try package_read.writeGame(allocator, io, tmp.dir, &.{
+        .{ .path = "a", .data = "abcd" },
+        .{ .path = "old.txt", .data = "remove me" },
+    });
+    const root = try package_read.testRoot(allocator, &tmp.sub_path);
+    const game = try std.fs.path.join(allocator, &.{ root, "game" });
+    const update: testing.HdiffPackage = .{
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .files = &.{.{ .path = "dir/new.txt", .data = "new" }},
+        .deletions = &.{"old.txt"},
+        .version_info = "CNBetaWin3.3.4",
+    };
+    const package_path = try package_read.packagePath(allocator, root, "delta", .tar_zstd);
+    try testing.writeHdiffPackage(allocator, io, package_path, update);
+    const other = try package_read.packagePath(allocator, root, "other", .tar_zstd);
+    try testing.writeHdiffPackage(allocator, io, other, update);
+    try std.testing.expectEqual(@as(?UnfinishedKind, null), try unfinishedUpdateKind(io, game));
+
+    try testing.stopPackageSwapPartWay(allocator, io, package_path, game);
+    try std.testing.expectEqual(@as(?UnfinishedKind, .package), try unfinishedUpdateKind(io, game));
+    try std.testing.expect(try unfinishedUpdate(io, game));
+    _ = try tmp.dir.statFile(io, "game/.zift-package-update", .{});
+    // Cut short after its first file: `a` is new, and dir/new.txt isn't there yet.
+    try std.testing.expectEqualStrings("abXd", try tmp.dir.readFileAlloc(io, "game/a", allocator, .limited(16)));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/dir/new.txt", .{}));
+
+    // Another package can't finish it.
+    var script: ScriptedPrompter = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try std.testing.expectError(error.Reported, applyPackages(allocator, io, .{
+        .package_paths = &.{other},
+        .directory_path = game,
+        .prompter = script.prompter(),
+        .out = &output.writer,
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "The game's last update was cut short while swapping files from delta.tar.zst. Finish it with those same files.\n") != null);
+    try std.testing.expectEqual(@as(?UnfinishedKind, .package), try unfinishedUpdateKind(io, game));
+
+    // The same package finishes it, without asking anything: the game needs it.
+    var applied: usize = 0;
+    const result = try applyPackages(allocator, io, .{
+        .package_paths = &.{package_path},
+        .directory_path = game,
+        .applied = &applied,
+        .prompter = script.prompter(),
+        .out = &output.writer,
+    });
+    try std.testing.expect(result.finished_cut_short);
+    try std.testing.expectEqual(@as(usize, 1), applied);
+    // Every file is new, and `a` was patched once.
+    try std.testing.expectEqualStrings("abXd", try tmp.dir.readFileAlloc(io, "game/a", allocator, .limited(16)));
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFileAlloc(io, "game/dir/new.txt", allocator, .limited(16)));
+    try std.testing.expectEqualStrings("CNBetaWin3.3.4", try tmp.dir.readFileAlloc(io, "game/version_info", allocator, .limited(16)));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/old.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/.zift-package-update", .{}));
+    var listing = try tmp.dir.openDir(io, "game", .{ .iterate = true });
+    defer listing.close(io);
+    var entries = listing.iterate();
+    while (try entries.next(io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".zift-work"));
+    try std.testing.expectEqual(@as(?UnfinishedKind, null), try unfinishedUpdateKind(io, game));
 }
 
 /// One entry of a package written by `testing.writeHdiffPackage`, in the order it was stored.
