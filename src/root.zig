@@ -245,6 +245,130 @@ pub const testing = struct {
             return error.UpdateNotStopped;
         } else |err| if (err != error.Interrupted) return err;
     }
+
+    /// A game file the package updates with an HDIFF13 patch.
+    pub const Patch = struct { path: []const u8, old: []const u8, new: []const u8 };
+
+    pub const PackageFormat = enum { zip, tar_zstd };
+
+    /// What `writeHdiffPackage` puts in an HPack-style update package: the layout the
+    /// game's own updater ships, with `deletefiles.txt`, `hdifffiles.txt` and the file lists.
+    pub const HdiffPackage = struct {
+        format: PackageFormat = .tar_zstd,
+        /// Written whole.
+        files: []const File = &.{},
+        /// HDIFF13 (stored) patches from `old` to `new`, made with Zift's own writer.
+        patches: []const Patch = &.{},
+        deletions: []const []const u8 = &.{},
+        /// Game files the new manifests list too, which the package doesn't change.
+        unchanged: []const File = &.{},
+        /// Paths (from files, patches or unchanged) listed in Audio_Chinese_pkg_version
+        /// instead of pkg_version. A path that is in none of those three is ignored.
+        voice: []const []const u8 = &.{},
+        version_info: ?[]const u8 = null,
+        readme: bool = true,
+        /// Entries written as they are and listed nowhere, such as `.Gale/info.json`.
+        extra: []const File = &.{},
+        /// When set, these lines replace the generated pkg_version (to test wrong MD5s).
+        pkg_version: ?[]const u8 = null,
+        /// When set, these bytes replace the generated `deletefiles.txt`
+        /// (to test CRLF line ends, blank lines or a missing final newline).
+        deletefiles: ?[]const u8 = null,
+        /// When set, these bytes replace the generated `Audio_Chinese_pkg_version`,
+        /// which is then written even when `voice` is empty.
+        audio_pkg_version: ?[]const u8 = null,
+    };
+
+    /// Writes a package at `path` the way the game's updater ships one. Its entries come in
+    /// this order: `deletefiles.txt`, one `<path>.hdiff` per patch, `hdifffiles.txt` (no
+    /// final newline), `pkg_version`, `Audio_Chinese_pkg_version` (only with `voice` files or
+    /// an `audio_pkg_version`), `version_info` (only when given), `files`, `extra`, and
+    /// `README.txt` (unless `readme` is off).
+    pub fn writeHdiffPackage(allocator: std.mem.Allocator, io: std.Io, path: []const u8, package: HdiffPackage) !void {
+        const hdiff = @import("hdiff.zig");
+        const ids = @import("core/ids.zig");
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+
+        // The patches first, in a folder of their own next to the package that is removed afterwards.
+        const patch_bytes = try scratch.alloc([]const u8, package.patches.len);
+        if (package.patches.len != 0) {
+            const work_path = try std.fmt.allocPrint(scratch, "{s}.patch-work", .{path});
+            try std.Io.Dir.cwd().createDirPath(io, work_path);
+            defer std.Io.Dir.cwd().deleteTree(io, work_path) catch {};
+            var work = try std.Io.Dir.cwd().openDir(io, work_path, .{});
+            defer work.close(io);
+            const old_path = try std.fs.path.join(scratch, &.{ work_path, "old" });
+            const new_path = try std.fs.path.join(scratch, &.{ work_path, "new" });
+            const patch_path = try std.fs.path.join(scratch, &.{ work_path, "patch" });
+            for (package.patches, patch_bytes) |patch, *bytes| {
+                try work.writeFile(io, .{ .sub_path = "old", .data = patch.old });
+                try work.writeFile(io, .{ .sub_path = "new", .data = patch.new });
+                try work.writeFile(io, .{ .sub_path = "patch", .data = "" });
+                var progress: hdiff.Progress = .{};
+                _ = try hdiff.createAt(
+                    scratch,
+                    io,
+                    .{ .path = old_path, .size = patch.old.len, .digest = ids.Digest.of(patch.old) },
+                    .{ .path = new_path, .size = patch.new.len, .digest = ids.Digest.of(patch.new) },
+                    patch_path,
+                    0,
+                    .{ .format = .h13, .compression = .stored },
+                    &progress,
+                );
+                bytes.* = try work.readFileAlloc(io, "patch", scratch, .limited(64 * 1024 * 1024));
+            }
+        }
+
+        var deleted: std.Io.Writer.Allocating = .init(scratch);
+        for (package.deletions) |deletion| try deleted.writer.print("{s}\n", .{deletion});
+        var patched: std.Io.Writer.Allocating = .init(scratch);
+        for (package.patches, 0..) |patch, index| {
+            if (index != 0) try patched.writer.writeByte('\n');
+            try patched.writer.print("{{\"remoteName\": {f}}}", .{std.json.fmt(patch.path, .{})});
+        }
+        var main_list: std.Io.Writer.Allocating = .init(scratch);
+        var voice_list: std.Io.Writer.Allocating = .init(scratch);
+        for (package.files) |file| try writeManifestRow(listFor(package.voice, file.path, &main_list, &voice_list), file.path, file.data);
+        for (package.patches) |patch| try writeManifestRow(listFor(package.voice, patch.path, &main_list, &voice_list), patch.path, patch.new);
+        for (package.unchanged) |file| try writeManifestRow(listFor(package.voice, file.path, &main_list, &voice_list), file.path, file.data);
+
+        var builder = try @import("archive/writer.zig").Builder.init(allocator, io, std.fs.path.dirname(path) orelse ".", path, switch (package.format) {
+            .zip => .zip_deflate,
+            .tar_zstd => .tar_zstd,
+        }, .{});
+        defer builder.deinit();
+        try addBytes(&builder, "deletefiles.txt", package.deletefiles orelse deleted.written());
+        for (package.patches, patch_bytes) |patch, bytes| {
+            try addBytes(&builder, try std.fmt.allocPrint(scratch, "{s}.hdiff", .{patch.path}), bytes);
+        }
+        try addBytes(&builder, "hdifffiles.txt", patched.written());
+        try addBytes(&builder, "pkg_version", package.pkg_version orelse main_list.written());
+        if (package.audio_pkg_version != null or package.voice.len != 0)
+            try addBytes(&builder, "Audio_Chinese_pkg_version", package.audio_pkg_version orelse voice_list.written());
+        if (package.version_info) |version| try addBytes(&builder, "version_info", version);
+        for (package.files) |file| try addBytes(&builder, file.path, file.data);
+        for (package.extra) |file| try addBytes(&builder, file.path, file.data);
+        if (package.readme) try addBytes(&builder, "README.txt", "Made by writeHdiffPackage.");
+        try builder.finish();
+    }
+
+    fn addBytes(builder: *@import("archive/writer.zig").Builder, path: []const u8, bytes: []const u8) !void {
+        try builder.add(.{ .path = path, .size = bytes.len, .data = .{ .bytes = bytes } }, null);
+    }
+
+    /// Where the manifest row for `path` goes: voice files have their own list.
+    fn listFor(voice: []const []const u8, path: []const u8, main_list: *std.Io.Writer.Allocating, voice_list: *std.Io.Writer.Allocating) *std.Io.Writer {
+        for (voice) |voice_path| if (std.mem.eql(u8, voice_path, path)) return &voice_list.writer;
+        return &main_list.writer;
+    }
+
+    fn writeManifestRow(writer: *std.Io.Writer, path: []const u8, data: []const u8) !void {
+        var digest: [16]u8 = undefined;
+        std.crypto.hash.Md5.hash(data, &digest, .{});
+        try writer.print("{{\"remoteName\": {f}, \"md5\": \"{x}\", \"fileSize\": {d}}}\n", .{ std.json.fmt(path, .{}), digest, data.len });
+    }
 };
 
 test "the testing helpers make a ZIP and a .ziff that update a fake client's version" {
@@ -401,6 +525,142 @@ test "an update stopped part-way is unfinished until the same .ziff finishes it"
     try applyDelta(allocator, io, .{ .delta_path = ziff_path, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
     try std.testing.expect(!try unfinishedUpdate(io, game));
     try std.testing.expectEqualStrings("CNBetaWin3.3.4", (try detectIdentity(allocator, io, game)).?.version);
+}
+
+/// One entry of a package written by `testing.writeHdiffPackage`, in the order it was stored.
+const PackageEntry = struct { name: []const u8, data: []const u8 };
+
+fn readPackageEntries(allocator: std.mem.Allocator, io: std.Io, path: []const u8, format: testing.PackageFormat) ![]const PackageEntry {
+    var entries: std.ArrayList(PackageEntry) = .empty;
+    switch (format) {
+        .tar_zstd => {
+            const size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size;
+            const stream = try @import("archive/tar.zig").Stream.init(allocator, io, path, 0, size);
+            defer stream.deinit();
+            while (try stream.next()) |file| {
+                const name = try allocator.dupe(u8, file.name);
+                try entries.append(allocator, .{ .name = name, .data = try stream.readCurrentAlloc(allocator, file, 1 << 20) });
+            }
+        },
+        .zip => {
+            const zip = @import("archive/zip.zig");
+            var file = try std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false });
+            defer file.close(io);
+            var buffer: [64 * 1024]u8 = undefined;
+            var reader = file.reader(io, &buffer);
+            const central = try zip.readCentral(allocator, &reader);
+            for (central.entries) |entry| {
+                try entries.append(allocator, .{ .name = entry.path, .data = try zip.extractEntryAlloc(allocator, &reader, entry, 1 << 20) });
+            }
+        },
+    }
+    return entries.items;
+}
+
+fn expectPackageNames(entries: []const PackageEntry, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, entries.len);
+    for (expected, entries) |name, entry| try std.testing.expectEqualStrings(name, entry.name);
+}
+
+/// The pkg_version row a package lists for `path` holding `data`.
+fn expectedManifestRow(allocator: std.mem.Allocator, path: []const u8, data: []const u8) ![]u8 {
+    var digest: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(data, &digest, .{});
+    return std.fmt.allocPrint(allocator, "{{\"remoteName\": \"{s}\", \"md5\": \"{x}\", \"fileSize\": {d}}}\n", .{ path, digest, data.len });
+}
+
+test "writeHdiffPackage makes packages Zift's command line applies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    for ([_]testing.PackageFormat{ .zip, .tar_zstd }) |format| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "game");
+        try tmp.dir.writeFile(io, .{ .sub_path = "game/old.txt", .data = "remove me" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "game/a", .data = "abcd" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "game/same", .data = "kept" });
+        const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        const game = try std.fs.path.join(allocator, &.{ root, "game" });
+        const extension = if (format == .zip) ".zip" else ".tar.zst";
+        const package_path = try std.fmt.allocPrint(allocator, "{s}/package{s}", .{ root, extension });
+
+        try testing.writeHdiffPackage(allocator, io, package_path, .{
+            .format = format,
+            .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+            .files = &.{.{ .path = "dir/new.txt", .data = "new" }},
+            .deletions = &.{"old.txt"},
+            .unchanged = &.{.{ .path = "same", .data = "kept" }},
+            .version_info = "CNBetaWin3.3.4",
+        });
+        // The patch scratch folder is gone: only the game and the package are left.
+        var listing = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+        defer listing.close(io);
+        var left: usize = 0;
+        var iterator = listing.iterate();
+        while (try iterator.next(io)) |_| left += 1;
+        try std.testing.expectEqual(@as(usize, 2), left);
+
+        var script: ScriptedPrompter = .{ .answers = &.{} };
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        try apply.run(allocator, io, .{ .delta_path = package_path, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
+
+        try std.testing.expectEqualStrings("abXd", try tmp.dir.readFileAlloc(io, "game/a", allocator, .limited(16)));
+        try std.testing.expectEqualStrings("new", try tmp.dir.readFileAlloc(io, "game/dir/new.txt", allocator, .limited(16)));
+        try std.testing.expectEqualStrings("kept", try tmp.dir.readFileAlloc(io, "game/same", allocator, .limited(16)));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/old.txt", .{}));
+        const pkg_version = try tmp.dir.readFileAlloc(io, "game/pkg_version", allocator, .limited(4096));
+        try std.testing.expect(std.mem.indexOf(u8, pkg_version, try expectedManifestRow(allocator, "a", "abXd")) != null);
+        try std.testing.expect(std.mem.indexOf(u8, pkg_version, "\"remoteName\": \"same\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pkg_version, "\"remoteName\": \"dir/new.txt\"") != null);
+
+        // The entries come in the order a real package has them.
+        const entries = try readPackageEntries(allocator, io, package_path, format);
+        try expectPackageNames(entries, &.{ "deletefiles.txt", "a.hdiff", "hdifffiles.txt", "pkg_version", "version_info", "dir/new.txt", "README.txt" });
+        try std.testing.expectEqualStrings("old.txt\n", entries[0].data);
+        try std.testing.expect(std.mem.startsWith(u8, entries[1].data, "HDIFF13"));
+        try std.testing.expectEqualStrings("{\"remoteName\": \"a\"}", entries[2].data);
+        try std.testing.expectEqualStrings("CNBetaWin3.3.4", entries[4].data);
+
+        // Voice files go to their own list, extra entries are listed nowhere, and the README is optional.
+        const voice_path = try std.fmt.allocPrint(allocator, "{s}/voice{s}", .{ root, extension });
+        try testing.writeHdiffPackage(allocator, io, voice_path, .{
+            .format = format,
+            .patches = &.{.{ .path = "voice.bin", .old = "old voice", .new = "new voice" }},
+            .files = &.{.{ .path = "x", .data = "xx" }},
+            .deletions = &.{ "gone", "dir/gone" },
+            .unchanged = &.{.{ .path = "keep", .data = "k" }},
+            .voice = &.{ "voice.bin", "keep" },
+            .extra = &.{.{ .path = ".Gale/info.json", .data = "{}" }},
+            .readme = false,
+        });
+        const voice_entries = try readPackageEntries(allocator, io, voice_path, format);
+        try expectPackageNames(voice_entries, &.{ "deletefiles.txt", "voice.bin.hdiff", "hdifffiles.txt", "pkg_version", "Audio_Chinese_pkg_version", "x", ".Gale/info.json" });
+        try std.testing.expectEqualStrings("gone\ndir/gone\n", voice_entries[0].data);
+        try std.testing.expectEqualStrings(try expectedManifestRow(allocator, "x", "xx"), voice_entries[3].data);
+        try std.testing.expectEqualStrings(
+            try std.mem.concat(allocator, u8, &.{ try expectedManifestRow(allocator, "voice.bin", "new voice"), try expectedManifestRow(allocator, "keep", "k") }),
+            voice_entries[4].data,
+        );
+
+        // The overrides replace what would have been generated, and an audio list is written even with no voice files.
+        const override_path = try std.fmt.allocPrint(allocator, "{s}/override{s}", .{ root, extension });
+        try testing.writeHdiffPackage(allocator, io, override_path, .{
+            .format = format,
+            .files = &.{.{ .path = "x", .data = "xx" }},
+            .deletions = &.{"gone"},
+            .deletefiles = "one\r\n\r\ntwo",
+            .pkg_version = "not a list\n",
+            .audio_pkg_version = "audio\n",
+        });
+        const override_entries = try readPackageEntries(allocator, io, override_path, format);
+        try expectPackageNames(override_entries, &.{ "deletefiles.txt", "hdifffiles.txt", "pkg_version", "Audio_Chinese_pkg_version", "x", "README.txt" });
+        try std.testing.expectEqualStrings("one\r\n\r\ntwo", override_entries[0].data);
+        try std.testing.expectEqualStrings("", override_entries[1].data);
+        try std.testing.expectEqualStrings("not a list\n", override_entries[2].data);
+        try std.testing.expectEqualStrings("audio\n", override_entries[3].data);
+    }
 }
 
 test "every public library function compiles" {
