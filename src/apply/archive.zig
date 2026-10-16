@@ -180,6 +180,28 @@ const StandardSpacePlan = struct {
     sources: []const HdiffSourcePlan,
 };
 
+/// Space a package apply needs: every staged file once, plus the largest single entry's
+/// extra copies (a retry, or the second reconstruction when the manifest has no MD5).
+pub const SpaceTally = struct {
+    final: u64 = 0,
+    largest_extra: u64 = 0,
+
+    pub fn addFull(self: *SpaceTally, size: u64) void {
+        self.final +|= size;
+        self.largest_extra = @max(self.largest_extra, size);
+    }
+
+    pub fn addPatch(self: *SpaceTally, diff_size: u64, target_size: u64, md5_known: bool) void {
+        const copies: u64 = if (md5_known) 1 else 3;
+        self.final +|= diff_size +| target_size;
+        self.largest_extra = @max(self.largest_extra, diff_size +| target_size *| copies);
+    }
+
+    pub fn required(self: SpaceTally) u64 {
+        return self.final +| self.largest_extra;
+    }
+};
+
 fn reportSourceProblems(out: *std.Io.Writer, sources: []const HdiffSourcePlan) !void {
     for (sources) |source| switch (source.binding) {
         .ready => {},
@@ -482,8 +504,7 @@ fn zipSpaceRequired(
     var sources: std.ArrayList(HdiffSourcePlan) = .empty;
     errdefer sources.deinit(allocator);
 
-    var staged: u64 = 0;
-    var peak: u64 = 0;
+    var tally: SpaceTally = .{};
     for (archive.entries) |entry| {
         if (isStandardControl(controls.method, entry.path)) {
             if (progress) |value| try value.finishFile();
@@ -508,17 +529,13 @@ fn zipSpaceRequired(
                 .binding = source_binding,
                 .target_size = info.target_size,
             });
-            const target_copies: u64 = if (authoritativeTargetMd5(package, target) != null) 2 else 4;
-            staged +|= entry.zip_entry.uncompressed_size *| 2;
-            staged +|= info.target_size *| target_copies;
-            peak = @max(peak, staged);
+            tally.addPatch(entry.zip_entry.uncompressed_size, info.target_size, authoritativeTargetMd5(package, target) != null);
         } else {
-            staged +|= entry.zip_entry.uncompressed_size *| 2;
-            peak = @max(peak, staged);
+            tally.addFull(entry.zip_entry.uncompressed_size);
         }
         if (progress) |value| try value.finishFile();
     }
-    return .{ .required = peak, .sources = try sources.toOwnedSlice(allocator) };
+    return .{ .required = tally.required(), .sources = try sources.toOwnedSlice(allocator) };
 }
 
 fn captureHdiffSourceBinding(
@@ -919,8 +936,7 @@ fn tarSpaceRequired(
     var sources: std.ArrayList(HdiffSourcePlan) = .empty;
     errdefer sources.deinit(allocator);
 
-    var staged: u64 = 0;
-    var peak: u64 = 0;
+    var tally: SpaceTally = .{};
     for (scan.entries) |entry| {
         if (isStandardControl(scan.controls.method, entry.path)) {
             if (progress) |value| try value.finishFile();
@@ -941,17 +957,13 @@ fn tarSpaceRequired(
                 .binding = source_binding,
                 .target_size = info.target_size,
             });
-            const target_copies: u64 = if (authoritativeTargetMd5(scan.package, target) != null) 2 else 4;
-            staged +|= entry.size *| 2;
-            staged +|= info.target_size *| target_copies;
-            peak = @max(peak, staged);
+            tally.addPatch(entry.size, info.target_size, authoritativeTargetMd5(scan.package, target) != null);
         } else {
-            staged +|= entry.size *| 2;
-            peak = @max(peak, staged);
+            tally.addFull(entry.size);
         }
         if (progress) |value| try value.finishFile();
     }
-    return .{ .required = peak, .sources = try sources.toOwnedSlice(allocator) };
+    return .{ .required = tally.required(), .sources = try sources.toOwnedSlice(allocator) };
 }
 
 fn standardPreflight(
@@ -3297,6 +3309,81 @@ test "HDiff tar.zst scan includes bounded retry and independent reconstruction s
     for (scan.entries) |entry| try std.testing.expect(entry.scan_md5 != null);
     const space = try tarSpaceRequired(allocator, io, tmp.dir, scan, &counters, null);
     try std.testing.expectEqual(@as(u64, patch.len * 2 + 4 * 4), space.required);
+}
+
+test "space required counts each staged file once, plus the largest file's extra copies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const ten = "0123456789";
+    const thirty = "012345678901234567890123456789";
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        const zip_path = try std.fs.path.join(allocator, &.{ root, "delta.zip" });
+        {
+            var builder = try zip.Builder.init(allocator, io, root, zip_path, .deflate);
+            defer builder.deinit();
+            try builder.add(.{ .path = "ten.bin", .size = ten.len, .data = .{ .bytes = ten } }, null);
+            try builder.add(.{ .path = "thirty.bin", .size = thirty.len, .data = .{ .bytes = thirty } }, null);
+            try builder.add(.{ .path = "hdifffiles.txt", .size = 0, .data = .{ .bytes = "" } }, null);
+            try builder.add(.{ .path = "deletefiles.txt", .size = 0, .data = .{ .bytes = "" } }, null);
+            try builder.finish();
+        }
+        var file = try std.Io.Dir.cwd().openFile(io, zip_path, .{ .allow_directory = false });
+        defer file.close(io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var reader = file.reader(io, &buffer);
+        const archive = try zip.readCentral(allocator, &reader);
+        const controls = try readStandardZipControls(allocator, &reader, archive);
+        var counters: integrity_run.Counters = .{};
+        const space = try zipSpaceRequired(allocator, io, tmp.dir, &reader, archive, controls, null, &counters, null);
+        try std.testing.expectEqual(@as(u64, 40 + 30), space.required);
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        const archive_path = try std.fs.path.join(allocator, &.{ root, "delta.tar.zst" });
+        {
+            var builder = try tar_zstd.Builder.init(allocator, io, root, archive_path, 3);
+            defer builder.deinit();
+            try builder.add(.{ .path = "ten.bin", .size = ten.len, .data = .{ .bytes = ten } }, null);
+            try builder.add(.{ .path = "thirty.bin", .size = thirty.len, .data = .{ .bytes = thirty } }, null);
+            try builder.add(.{ .path = "hdifffiles.txt", .size = 0, .data = .{ .bytes = "" } }, null);
+            try builder.add(.{ .path = "deletefiles.txt", .size = 0, .data = .{ .bytes = "" } }, null);
+            try builder.finish();
+        }
+        var archive_file = try fs.openRead(io, std.Io.Dir.cwd(), archive_path);
+        defer archive_file.close(io);
+        const archive_size = (try archive_file.stat(io)).size;
+        var counters: integrity_run.Counters = .{};
+        const scan = try scanStandardTar(allocator, io, archive_file, archive_size, root, &counters, null);
+        const space = try tarSpaceRequired(allocator, io, tmp.dir, scan, &counters, null);
+        try std.testing.expectEqual(@as(u64, 40 + 30), space.required);
+    }
+}
+
+test "space tally counts a patch's extra copies by whether its MD5 is known" {
+    var tally: SpaceTally = .{};
+    tally.addFull(10);
+    tally.addPatch(25, 4, true);
+    try std.testing.expectEqual(@as(u64, 10 + 29), tally.final);
+    try std.testing.expectEqual(@as(u64, 25 + 4), tally.largest_extra);
+    try std.testing.expectEqual(@as(u64, 39 + 29), tally.required());
+
+    tally.addPatch(25, 4, false);
+    try std.testing.expectEqual(@as(u64, 10 + 29 + 29), tally.final);
+    try std.testing.expectEqual(@as(u64, 25 + 4 * 3), tally.largest_extra);
+    try std.testing.expectEqual(@as(u64, 68 + 37), tally.required());
+
+    var huge: SpaceTally = .{};
+    huge.addPatch(std.math.maxInt(u64), std.math.maxInt(u64), false);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), huge.required());
 }
 
 test "HDiff archives skip a missing source while publishing independent files and removals" {
