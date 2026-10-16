@@ -162,6 +162,7 @@ test {
     _ = @import("create.zig");
     _ = @import("delta.zig");
     _ = @import("apply/archive.zig");
+    _ = @import("apply/package_read.zig");
     _ = @import("apply/transaction.zig");
     _ = @import("apply/integrity_run.zig");
     _ = @import("format/detect.zig");

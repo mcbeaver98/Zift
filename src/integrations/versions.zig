@@ -145,7 +145,6 @@ pub fn detectZzzVersion(allocator: std.mem.Allocator, io: std.Io, root: []const 
     var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .access_sub_paths = true });
     defer dir.close(io);
 
-    var scan_buf: [read_buffer_size + scan_tail_size]u8 = undefined;
     var iterator = dir.iterate();
     while (try iterator.next(io)) |entry| {
         if (entry.kind != .directory or !std.ascii.endsWithIgnoreCase(entry.name, "_Data")) continue;
@@ -157,12 +156,18 @@ pub fn detectZzzVersion(allocator: std.mem.Allocator, io: std.Io, root: []const 
         };
         defer file.close(io);
 
-        if (try readAppVersion(io, file, &scan_buf)) |found| {
-            const full = try allocator.dupe(u8, found);
-            return .{ .full = full, .parts = splitClientVersion(full) };
-        }
+        if (try versionFromFile(allocator, io, file)) |version| return version;
     }
     return null;
+}
+
+/// The version a Zenless Zone Zero `resources.assets` names in its `app_version` entry, or
+/// null when it has none. The version is allocated with `allocator`.
+pub fn versionFromFile(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File) !?Version {
+    var scan_buf: [read_buffer_size + scan_tail_size]u8 = undefined;
+    const found = try readAppVersion(io, file, &scan_buf) orelse return null;
+    const full = try allocator.dupe(u8, found);
+    return .{ .full = full, .parts = splitClientVersion(full) };
 }
 
 fn readAppVersion(io: std.Io, file: std.Io.File, buf: []u8) !?[]const u8 {

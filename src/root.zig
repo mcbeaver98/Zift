@@ -10,6 +10,7 @@ const classify = @import("format/detect.zig");
 const extract_mod = @import("extract.zig");
 const integrations = @import("integrations.zig");
 const interrupt = @import("interrupt.zig");
+const package_read = @import("apply/package_read.zig");
 const prompter = @import("prompter.zig");
 const reasons = @import("reasons.zig");
 const storage = @import("storage.zig");
@@ -101,6 +102,38 @@ pub fn applyDelta(allocator: std.mem.Allocator, io: std.Io, request: ApplyReques
         return apply.reportDeltaReadError(request.out, request.delta_path, err);
     if (kind != .ziff) return error.OnlyZiffSupported;
     return apply.run(allocator, io, request);
+}
+
+pub const UpdateFileKind = enum { ziff, archive };
+
+/// From the first bytes: a `.ziff`, or a ZIP or zstd archive (an hdiff package, or not:
+/// `readPackages` tells). `error.NotAnUpdateFile` otherwise.
+pub fn updateFileKind(io: std.Io, path: []const u8) !UpdateFileKind {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false });
+    defer file.close(io);
+    if (try classify.classifyFile(io, file) == .ziff) return .ziff;
+    var magic: [4]u8 = undefined;
+    if (try file.readPositionalAll(io, &magic, 0) == magic.len and package_read.archiveKind(magic) != null) return .archive;
+    return error.NotAnUpdateFile;
+}
+
+pub const PackageMisfit = package_read.Misfit;
+pub const PackageInfo = package_read.Info;
+pub const PackagesSummary = package_read.Summary;
+pub const PackageVersionSource = package_read.VersionSource;
+pub const ReadPackagesRequest = package_read.ReadRequest;
+
+/// Reads hdiff update packages (`.zip` or `.tar.zst` with `hdifffiles.txt` and
+/// `deletefiles.txt`), in the order they apply, against the game in `request.directory`,
+/// and changes nothing. Each package is read whole once, so a damaged or cut-short one is
+/// found here. Says which version they lead to, which patched files don't fit the game
+/// (game or voice-pack files), and the free space applying them needs.
+/// `error.NotAnUpdatePackage`, `error.PackageDamaged`, `error.PackageVersionUnknown` or
+/// `error.SamePackageTwice` (and `error.SourcePreflightFailed` when the version can only come
+/// from a `resources.assets` patch that doesn't fit the game's file), with `request.failed`
+/// naming the package. Everything returned is allocated with `allocator`.
+pub fn readPackages(allocator: std.mem.Allocator, io: std.Io, request: ReadPackagesRequest) !PackagesSummary {
+    return package_read.read(allocator, io, request);
 }
 
 /// Whether a `.ziff` update of `directory` was stopped part-way (Ctrl+C, an error, or a

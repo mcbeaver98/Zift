@@ -107,12 +107,12 @@ pub fn applyTrackedFromDir(
     return applyStandardZip(allocator, io, archive_size, delta_path, directory_path, options, out, archive, &reader, counters);
 }
 
-fn isZstdFrameStart(magic: u32) bool {
+pub fn isZstdFrameStart(magic: u32) bool {
     return magic == 0xfd2fb528 or magic & 0xfffffff0 == 0x184d2a50;
 }
 
 const StandardMethod = enum { file_delta, hdiff };
-const StandardControls = struct {
+pub const StandardControls = struct {
     source_identity: ?integrations.Identity = null,
     method: StandardMethod,
     hdiff_paths: []const []const u8,
@@ -155,7 +155,7 @@ fn discardWorkspaceGuardRequired(io: std.Io, guard: std.Io.File) !void {
         guard.close(io);
     }
 }
-const PackageState = struct { software: integrations.Software, state: integrations.State };
+pub const PackageState = struct { software: integrations.Software, state: integrations.State };
 const StandardIdentity = struct {
     installed: ?integrations.Identity = null,
     target_version: ?integrations.Version = null,
@@ -211,7 +211,7 @@ fn reportSourceProblems(out: *std.Io.Writer, sources: []const HdiffSourcePlan) !
     };
 }
 
-fn authoritativeTargetMd5(package: ?PackageState, path: []const u8) ?[16]u8 {
+pub fn authoritativeTargetMd5(package: ?PackageState, path: []const u8) ?[16]u8 {
     const state = if (package) |value| value.state else return null;
     if (state.digest_authority != .authoritative) return null;
     const expected = state.expected.find(path) orelse return null;
@@ -230,7 +230,7 @@ fn rejectPrimaryManifestDirectory(software: integrations.Software, path: []const
     if (integrations.isPrimaryManifestPath(software, path)) return error.InvalidExpectedState;
 }
 
-fn readStandardZipControls(allocator: std.mem.Allocator, reader: *std.Io.File.Reader, archive: zip.Archive) !StandardControls {
+pub fn readStandardZipControls(allocator: std.mem.Allocator, reader: *std.Io.File.Reader, archive: zip.Archive) !StandardControls {
     const source_identity = if (archive.find(delta.source_identity_path)) |entry|
         try std.json.parseFromSliceLeaky(integrations.Identity, allocator, try zip.extractEntryAlloc(allocator, reader, entry, 1024 * 1024), .{})
     else
@@ -248,7 +248,7 @@ fn readStandardZipControls(allocator: std.mem.Allocator, reader: *std.Io.File.Re
     return .{ .source_identity = source_identity, .method = .hdiff, .hdiff_paths = paths, .removals = removals };
 }
 
-fn packageStateZip(allocator: std.mem.Allocator, reader: *std.Io.File.Reader, archive: zip.Archive, software_value: ?integrations.Software) !?PackageState {
+pub fn packageStateZip(allocator: std.mem.Allocator, reader: *std.Io.File.Reader, archive: zip.Archive, software_value: ?integrations.Software) !?PackageState {
     const software = software_value orelse return null;
     for (archive.directories) |path| try rejectPrimaryManifestDirectory(software, path);
     for (archive.entries) |entry| {
@@ -266,7 +266,7 @@ fn packageStateZip(allocator: std.mem.Allocator, reader: *std.Io.File.Reader, ar
     return .{ .software = software, .state = try integrations.loadExpectedMetadata(allocator, software, try files.toOwnedSlice(allocator)) };
 }
 
-fn standardIdentityZip(allocator: std.mem.Allocator, reader: *std.Io.File.Reader, archive: zip.Archive, installed: ?integrations.Identity, software_value: ?integrations.Software) !StandardIdentity {
+pub fn standardIdentityZip(allocator: std.mem.Allocator, reader: *std.Io.File.Reader, archive: zip.Archive, installed: ?integrations.Identity, software_value: ?integrations.Software) !StandardIdentity {
     var identity: StandardIdentity = .{ .installed = installed };
     const software = software_value orelse return identity;
     if (!integrations.integration(software).identity_trustworthy) return identity;
@@ -279,7 +279,7 @@ fn standardIdentityZip(allocator: std.mem.Allocator, reader: *std.Io.File.Reader
     return identity;
 }
 
-fn isStandardControl(method: StandardMethod, path: []const u8) bool {
+pub fn isStandardControl(method: StandardMethod, path: []const u8) bool {
     if (std.mem.eql(u8, path, delta.source_identity_path)) return true;
     return switch (method) {
         .file_delta => std.mem.eql(u8, path, delta.file_delta_deletion_path),
@@ -287,7 +287,7 @@ fn isStandardControl(method: StandardMethod, path: []const u8) bool {
     };
 }
 
-fn standardTargetPath(method: StandardMethod, hdiff_set: std.StringHashMapUnmanaged(void), archive_path: []const u8) ?[]const u8 {
+pub fn standardTargetPath(method: StandardMethod, hdiff_set: std.StringHashMapUnmanaged(void), archive_path: []const u8) ?[]const u8 {
     if (method != .hdiff or !std.mem.endsWith(u8, archive_path, ".hdiff")) return null;
     const target = archive_path[0 .. archive_path.len - ".hdiff".len];
     return if (hdiff_set.contains(target)) target else null;
@@ -410,7 +410,7 @@ fn standardDestinationLayout(
     };
 }
 
-fn standardTargetPaths(allocator: std.mem.Allocator, entries: anytype, controls: StandardControls) ![]const []const u8 {
+pub fn standardTargetPaths(allocator: std.mem.Allocator, entries: anytype, controls: StandardControls) ![]const []const u8 {
     const scratch = std.heap.smp_allocator;
     var hdiff_set = try pathSet(scratch, controls.hdiff_paths);
     defer hdiff_set.deinit(scratch);
@@ -458,7 +458,7 @@ fn adjudicatedRepeatedObservationMajority(
     return selected;
 }
 
-fn confirmedZipHdiffPrefix(
+pub fn confirmedZipHdiffPrefix(
     allocator: std.mem.Allocator,
     reader: *std.Io.File.Reader,
     entry: zip.Entry,
@@ -681,21 +681,21 @@ fn validateGuardedHdiffPlan(plan: HdiffSourcePlan, info: hdiff.Info) !void {
     if (info.target_size != plan.target_size) return error.Md5Mismatch;
 }
 
-const TarEntry = struct {
+pub const TarEntry = struct {
     path: []const u8,
     size: u64,
     hdiff_prefix: ?[]const u8,
     scan_md5: ?[16]u8,
 };
 
-const TarScan = struct {
+pub const TarScan = struct {
     entries: []TarEntry,
     controls: StandardControls,
     package: ?PackageState,
     identity: StandardIdentity,
 };
 
-fn scanStandardTar(
+pub fn scanStandardTar(
     allocator: std.mem.Allocator,
     io: std.Io,
     archive_file: std.Io.File,
@@ -2303,7 +2303,7 @@ fn validateRemovalPaths(io: std.Io, directory_path: []const u8, paths: []const [
     }
 }
 
-fn cleanupArchiveWorkspace(
+pub fn cleanupArchiveWorkspace(
     io: std.Io,
     directory: std.Io.Dir,
     workspace: *transaction.Workspace,
@@ -2411,7 +2411,7 @@ fn commitStageChanges(io: std.Io, stage: *Stage, removals: []const clean.Extra, 
     }
 }
 
-fn parseHdiffList(allocator: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
+pub fn parseHdiffList(allocator: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
     const Row = struct { remoteName: []const u8 };
     var paths: std.ArrayList([]const u8) = .empty;
     const scratch = std.heap.smp_allocator;
@@ -2431,7 +2431,7 @@ fn parseHdiffList(allocator: std.mem.Allocator, bytes: []const u8) ![]const []co
     return paths.toOwnedSlice(allocator);
 }
 
-fn parseDeletionList(allocator: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
+pub fn parseDeletionList(allocator: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     const scratch = std.heap.smp_allocator;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -2449,7 +2449,7 @@ fn parseDeletionList(allocator: std.mem.Allocator, bytes: []const u8) ![]const [
     return paths.toOwnedSlice(allocator);
 }
 
-fn pathSet(allocator: std.mem.Allocator, paths: []const []const u8) !std.StringHashMapUnmanaged(void) {
+pub fn pathSet(allocator: std.mem.Allocator, paths: []const []const u8) !std.StringHashMapUnmanaged(void) {
     var set: std.StringHashMapUnmanaged(void) = .empty;
     errdefer set.deinit(allocator);
     try set.ensureTotalCapacity(allocator, @intCast(paths.len));

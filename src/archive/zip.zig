@@ -214,7 +214,8 @@ fn extractEntryToWriter(
     return extractEntryToWriterProgress(reader, entry, out, null);
 }
 
-fn extractEntryToWriterProgress(
+/// Unpacks `entry` into `out`, checking its size and CRC-32 (`error.ZipCrcMismatch`).
+pub fn extractEntryToWriterProgress(
     reader: *std.Io.File.Reader,
     entry: Entry,
     out: *std.Io.Writer,
@@ -1247,6 +1248,36 @@ test "extract rejects local and central flag mismatch" {
     const parsed = try readCentral(allocator, &reader);
     try std.testing.expectEqual(@as(usize, 1), parsed.entries.len);
     try std.testing.expectError(error.ZipMismatchFlags, extractEntryAlloc(allocator, &reader, parsed.entries[0], 16));
+}
+
+test "extract checks each entry's CRC-32" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const zip_path = try std.fs.path.join(allocator, &.{ root, "stored.zip" });
+    const payload = "bytes that get damaged";
+    {
+        var builder = try Builder.init(allocator, io, root, zip_path, .store);
+        defer builder.deinit();
+        try builder.add(.{ .path = "payload.bin", .size = payload.len, .data = .{ .bytes = payload } }, null);
+        try builder.finish();
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "stored.zip", allocator, .limited(64 * 1024));
+    bytes[std.mem.indexOf(u8, bytes, payload).?] ^= 0xff;
+    try tmp.dir.writeFile(io, .{ .sub_path = "stored.zip", .data = bytes });
+
+    var file = try std.Io.Dir.cwd().openFile(io, zip_path, .{ .allow_directory = false });
+    defer file.close(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    const parsed = try readCentral(allocator, &reader);
+    var sink_buffer: [256]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&sink_buffer);
+    try std.testing.expectError(error.ZipCrcMismatch, extractEntryToWriterProgress(&reader, parsed.entries[0], &sink.writer, null));
 }
 
 test "extract entry prefix reads only requested deflate bytes" {

@@ -46,6 +46,11 @@ pub fn text(err: anyerror) ?[]const u8 {
         error.InsufficientApplySpace => "There isn't enough free space on the game's drive for this update.",
         error.InstallChangedDuringConfirmation, error.FileChangedDuringClean, error.ContainerChangedDuringClassification => "Files changed while Zift was working. Close the game and any program using the folder, then try again.",
         error.OnlyZiffSupported => "Only .ziff updates can be applied here.",
+        error.NotAnUpdatePackage => "It isn't an update package: it has no hdifffiles.txt.",
+        error.PackageDamaged => "The update package is damaged or incomplete. Download it again.",
+        error.PackageVersionUnknown => "The update package doesn't say which game version it leads to.",
+        error.SamePackageTwice => "The same update package was given twice.",
+        error.NotAnUpdateFile => "It isn't an update file (.ziff, .zip or .tar.zst).",
         else => null,
     };
 }
@@ -90,4 +95,7 @@ test "known errors get plain words and unknown ones a code for bug reports" {
     try std.testing.expectEqualStrings("Something unexpected went wrong (code: SomethingNobodyWorded).", output.written());
     try std.testing.expect(text(error.NoSpaceLeft) != null);
     try std.testing.expect(text(error.SomethingNobodyWorded) == null);
+    for ([_]anyerror{ error.NotAnUpdatePackage, error.PackageDamaged, error.PackageVersionUnknown, error.SamePackageTwice, error.NotAnUpdateFile }) |package_error| {
+        try std.testing.expect(text(package_error) != null);
+    }
 }
