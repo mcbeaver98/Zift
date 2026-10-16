@@ -18,7 +18,8 @@ const generic = @import("../plan/generic.zig");
 const tree = @import("../tree.zig");
 const ziff_create = @import("../create/ziff.zig");
 const ziff_plan = @import("../create/ziff_plan.zig");
-const work_name = ".zift-work";
+/// Where a `.ziff` update keeps its progress (`state`) while it runs.
+pub const work_name = ".zift-work";
 const state_length = 104;
 const state_magic = "ZIFTIP00";
 const verify_group_bytes: u64 = 512 * 1024 * 1024;

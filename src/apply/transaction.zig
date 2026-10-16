@@ -646,6 +646,9 @@ pub const Commit = struct {
     mutations: MutationSet,
     // caller-owned
     workspace: *Workspace,
+    /// Tests only: `rollback` fails at once, as when the first file can't be put back: nothing
+    /// is put back, the recovery data is kept (`RECOVERY_REQUIRED`), and it's `RollbackConflict`.
+    fail_rollback: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -850,6 +853,10 @@ pub const Commit = struct {
     }
 
     pub fn rollback(self: *Commit) !void {
+        if (self.fail_rollback) {
+            self.preserveRecovery() catch {};
+            return error.RollbackConflict;
+        }
         if (builtin.target.os.tag == .windows) return self.rollbackGuardedInWorkspace();
         self.closeStagedGuards();
         self.quarantineGuardedPublications() catch {

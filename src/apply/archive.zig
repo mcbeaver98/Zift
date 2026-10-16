@@ -50,7 +50,9 @@ pub const Options = struct {
 /// - with `backup_path`, the files the swap replaces or deletes are backed up right before it;
 /// - the game folder holds a marker (`package_marker`) while it works: `building` once the work
 ///   folder is made, then `swapping`, with the swap's plan, right before the swap. It's removed
-///   after the work folder, and on every error, so only a crash leaves it;
+///   after the work folder, and on every error but one: a swap that fails and can't be put back
+///   (`error.RollbackConflict`) leaves the game part old and part new, so its marker stays, as
+///   after a crash, and the work folder keeps its recovery data;
 /// - Ctrl+C before the swap stops it with nothing changed (`error.Interrupted`); once the swap
 ///   has started, it finishes, and `package.zig` notices the stop afterwards.
 pub const PackageMode = struct {
@@ -73,6 +75,11 @@ pub const PackageMode = struct {
     crash_after_publish: ?usize = null,
     /// Tests only: after that many files are swapped in, the stop flag is raised, as Ctrl+C would.
     stop_after_publish: ?usize = null,
+    /// Tests only: after that many files are swapped in, the swap fails
+    /// (`error.SimulatedSwapFailure`), so it's put back.
+    fail_after_publish: ?usize = null,
+    /// Tests only: putting the swap back fails at once (`transaction.Commit.fail_rollback`).
+    rollback_conflict: bool = false,
 };
 
 /// Whether package mode leaves out the entry `entry_path` (whose patch target, if it's a
@@ -1215,6 +1222,7 @@ fn afterPublish(mode: ?PackageMode, published: usize) !void {
     const value = mode orelse return;
     if (value.stop_after_publish == published) interrupt.request();
     if (value.crash_after_publish == published) return error.SimulatedCrash;
+    if (value.fail_after_publish == published) return error.SimulatedSwapFailure;
 }
 
 fn applyStandardZip(
@@ -1263,10 +1271,12 @@ fn applyStandardZip(
     try standardPreflight(io, archive_size, delta_path, directory_path, options, controls.method, target_paths.len, controls.removals.len, identity, controls.source_identity, space.required +| backup_size, out);
     try out.flush();
 
-    // Package mode's marker goes after the work folder; a (test) crash keeps both.
+    // Package mode's marker goes after the work folder. A swap left part done keeps it: after a
+    // (test) crash, which keeps the work folder too, or when it couldn't be put back.
     var marked = false;
     var crashed = false;
-    defer if (marked and !crashed) package_marker.remove(io, preflight_directory);
+    var part_swapped = false;
+    defer if (marked and !part_swapped) package_marker.remove(io, preflight_directory);
     var workspace = transaction.Workspace.create(allocator, io, preflight_directory, path_layout.representability_paths) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     defer if (crashed) workspace.abandon() else cleanupArchiveWorkspace(io, preflight_directory, &workspace);
     if (options.package) |mode| {
@@ -1285,7 +1295,8 @@ fn applyStandardZip(
     mutations.validateBindings(preflight_directory) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     if (options.package) |mode| markPackageSwap(allocator, io, preflight_directory, mode, workspace.name, &stage) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, options.package, out) catch |err| {
-        if (err == error.SimulatedCrash) crashed = true;
+        crashed = err == error.SimulatedCrash;
+        part_swapped = crashed or err == error.RollbackConflict;
         return reportApplyError(out, delta_path, directory_path, err);
     };
     try out.writeByte('\n');
@@ -1976,10 +1987,12 @@ fn applyStandardTar(
     try standardPreflight(io, archive_size, delta_path, directory_path, options, scan.controls.method, target_paths.len, scan.controls.removals.len, scan.identity, scan.controls.source_identity, space.required +| backup_size, out);
     try out.flush();
 
-    // Package mode's marker goes after the work folder; a (test) crash keeps both.
+    // Package mode's marker goes after the work folder. A swap left part done keeps it: after a
+    // (test) crash, which keeps the work folder too, or when it couldn't be put back.
     var marked = false;
     var crashed = false;
-    defer if (marked and !crashed) package_marker.remove(io, preflight_directory);
+    var part_swapped = false;
+    defer if (marked and !part_swapped) package_marker.remove(io, preflight_directory);
     var workspace = transaction.Workspace.create(allocator, io, preflight_directory, path_layout.representability_paths) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     defer if (crashed) workspace.abandon() else cleanupArchiveWorkspace(io, preflight_directory, &workspace);
     if (options.package) |mode| {
@@ -1999,7 +2012,8 @@ fn applyStandardTar(
     mutations.validateBindings(preflight_directory) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     if (options.package) |mode| markPackageSwap(allocator, io, preflight_directory, mode, workspace.name, &stage) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, options.package, out) catch |err| {
-        if (err == error.SimulatedCrash) crashed = true;
+        crashed = err == error.SimulatedCrash;
+        part_swapped = crashed or err == error.RollbackConflict;
         return reportApplyError(out, delta_path, directory_path, err);
     };
     try out.writeByte('\n');
@@ -2699,6 +2713,7 @@ fn commitStage(
         mutations,
     );
     defer commit.deinit();
+    if (mode) |value| commit.fail_rollback = value.rollback_conflict;
     commitStageChanges(io, stage, removals, mode, out, &commit) catch |err| {
         // Tests only: a crash puts nothing back.
         if (err == error.SimulatedCrash) {

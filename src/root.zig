@@ -158,14 +158,16 @@ pub const PackageResult = package_apply.Result;
 /// and Delete package (`result.deleted_packages`, only when the game reports the new version),
 /// whose problems are warnings on `request.out`, not errors. Refusals are explained on
 /// `request.out` (`error.Reported`); errors reading the packages are `readPackages`' own.
-/// A swap a crash or power cut left cut short (`unfinishedUpdateKind` says `.package`) is
-/// finished first, from its work folder, when the same packages are given in the same order
-/// (`result.finished_cut_short`); the packages after it are then applied as usual, and when
-/// none is left nothing is asked and the steps afterwards run with `PackageOptions`' defaults.
-/// Ctrl+C during a swap lets it finish: with packages still to apply it then stops
-/// (`error.Interrupted`, naming them), and otherwise the steps afterwards are skipped
-/// (`result.stopped_after_swap`), as they are when Ctrl+C stops one of them; the update stands
-/// either way. Everything returned is allocated with `allocator`.
+/// A swap a crash or power cut left cut short, or that couldn't be put back after it failed
+/// (`unfinishedUpdateKind` says `.package`), is finished first, from its work folder, when the
+/// same packages are given in the same order (`result.finished_cut_short`); the packages after
+/// it are then applied as usual, and when none is left nothing is asked and the steps
+/// afterwards run with `PackageOptions`' defaults. An error returned after that finishing (the
+/// packages after it refused, the menu cancelled, Ctrl+C) still leaves the game moved forward:
+/// `request.applied` is then more than 0. Ctrl+C during a swap lets it finish: with packages
+/// still to apply it then stops (`error.Interrupted`, naming them), and otherwise the steps
+/// afterwards are skipped (`result.stopped_after_swap`), as they are when Ctrl+C stops one of
+/// them; the update stands either way. Everything returned is allocated with `allocator`.
 pub fn applyPackages(allocator: std.mem.Allocator, io: std.Io, request: PackageRequest) !PackageResult {
     return package_apply.apply(allocator, io, request);
 }
@@ -176,8 +178,9 @@ pub const UnfinishedKind = enum { ziff, package };
 /// some not, or null when none was:
 /// - `.ziff`: a `.ziff` update stopped by Ctrl+C, an error or a crash. `applyDelta` with the
 ///   same `.ziff` finishes it.
-/// - `.package`: an hdiff package's swap cut short by a crash or power cut. `applyPackages`
-///   with the same packages, in the same order, finishes it.
+/// - `.package`: an hdiff package's swap cut short by a crash or power cut, or one that failed
+///   and couldn't be put back. `applyPackages` with the same packages, in the same order,
+///   finishes it when its work folder still holds what the swap needs, and otherwise explains.
 /// `error.InvalidPackageMarker` when the record of a package update in progress can't be read.
 pub fn unfinishedUpdateKind(io: std.Io, directory: []const u8) !?UnfinishedKind {
     var dir = std.Io.Dir.cwd().openDir(io, directory, .{}) catch |err| switch (err) {
