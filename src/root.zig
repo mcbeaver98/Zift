@@ -10,6 +10,7 @@ const classify = @import("format/detect.zig");
 const extract_mod = @import("extract.zig");
 const integrations = @import("integrations.zig");
 const interrupt = @import("interrupt.zig");
+const package_apply = @import("apply/package.zig");
 const package_read = @import("apply/package_read.zig");
 const prompter = @import("prompter.zig");
 const reasons = @import("reasons.zig");
@@ -134,6 +135,24 @@ pub const ReadPackagesRequest = package_read.ReadRequest;
 /// naming the package. Everything returned is allocated with `allocator`.
 pub fn readPackages(allocator: std.mem.Allocator, io: std.Io, request: ReadPackagesRequest) !PackagesSummary {
     return package_read.read(allocator, io, request);
+}
+
+pub const PackageOptions = package_apply.Options;
+pub const PackageCheckMode = package_apply.CheckMode;
+pub const PackageRequest = package_apply.ApplyRequest;
+pub const PackageResult = package_apply.Result;
+
+/// Applies an hdiff update package to the game in `request.directory_path`. It's read whole
+/// first, and refused when a game file doesn't fit it (or a voice-pack file, unless
+/// `skip_voice_misfits`). Without `request.options`, HPack's menu and "Start the update?" are
+/// asked through `request.prompter` (no: `error.Aborted`). Every file is built and checked
+/// against the package's file lists before anything changes: a game file that fails stops it
+/// with nothing changed, and a voice-pack file that fails is left as it was
+/// (`result.skipped_voice`). `README.txt` and `.Gale/` aren't installed. Refusals are explained
+/// on `request.out` (`error.Reported`); errors reading the package are `readPackages`' own.
+/// Everything returned is allocated with `allocator`.
+pub fn applyPackages(allocator: std.mem.Allocator, io: std.Io, request: PackageRequest) !PackageResult {
+    return package_apply.apply(allocator, io, request);
 }
 
 /// Whether a `.ziff` update of `directory` was stopped part-way (Ctrl+C, an error, or a

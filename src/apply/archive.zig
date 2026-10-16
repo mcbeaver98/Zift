@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 
 const activity = @import("../activity.zig");
 const integrity_run = @import("integrity_run.zig");
+const package_read = @import("package_read.zig");
 const clean = @import("../clean.zig");
 const delta = @import("../delta.zig");
 const ui = @import("../ui.zig");
@@ -31,7 +32,46 @@ pub const Options = struct {
     prompter: Prompter,
     /// Free space on the game's drive; tests swap it.
     free_space: *const fn (std.Io, []const u8) anyerror!?u64 = storage.available,
+    /// Set only by `package.zig` (`zift.applyPackages`). Zift's own command line leaves it off.
+    package: ?PackageMode = null,
 };
+
+/// How `zift.applyPackages` applies an hdiff package, unlike Zift's own command line:
+/// - `README.txt` and anything under `.Gale/` (HPack's notes) are neither staged nor installed;
+/// - nothing is asked: a package for another version is explained and refused, and
+///   "Continue?" was asked as "Start the update?" already;
+/// - a deleted path the package also writes keeps the new file;
+/// - each built file is checked against the package's file lists. A game file that fails to
+///   build or check stops the update before the swap, with nothing changed (`error.Reported`);
+///   a voice file that fails is left as it was and isn't swapped in.
+pub const PackageMode = struct {
+    /// Every path the package's manifests list only in an Audio_*_pkg_version.
+    voice_paths: *const std.StringHashMapUnmanaged(void),
+    /// Voice misfits the caller agreed to leave as they are; not staged.
+    leave: *const std.StringHashMapUnmanaged(void),
+    /// Filled with every voice path left as it was (misfits, and voice files that failed).
+    skipped_voice: *std.ArrayList([]const u8),
+};
+
+/// Whether package mode leaves out the entry `entry_path` (whose patch target, if it's a
+/// patch, is `patch_target`): HPack's notes, and voice files the caller leaves as they are.
+fn packageSkips(mode: ?PackageMode, entry_path: []const u8, patch_target: ?[]const u8) bool {
+    const value = mode orelse return false;
+    return package_read.isNote(entry_path) or packageLeaves(value, patch_target);
+}
+
+fn packageLeaves(mode: PackageMode, patch_target: ?[]const u8) bool {
+    return if (patch_target) |target| mode.leave.contains(target) else false;
+}
+
+/// `packageSkips`, while staging: a voice file left as it is goes into `skipped_voice`.
+fn skipPackageEntry(allocator: std.mem.Allocator, mode: ?PackageMode, entry_path: []const u8, patch_target: ?[]const u8) !bool {
+    const value = mode orelse return false;
+    if (package_read.isNote(entry_path)) return true;
+    if (!packageLeaves(value, patch_target)) return false;
+    try value.skipped_voice.append(allocator, patch_target.?);
+    return true;
+}
 
 pub fn apply(
     allocator: std.mem.Allocator,
@@ -127,10 +167,15 @@ const StagedGuard = struct {
     path: []const u8,
 };
 
+/// A file that failed to stage: its path in the game, and why.
+const StageFailure = struct { path: []const u8, err: anyerror };
+
 const Stage = struct {
     errors: u64 = 0,
     targets: []Target,
     removals: []const []const u8,
+    /// One per error: what package mode needs to tell game files from voice files.
+    failures: []const StageFailure = &.{},
 
     fn paths(self: Stage, allocator: std.mem.Allocator) ![]const []const u8 {
         const result = try allocator.alloc([]const u8, self.targets.len);
@@ -497,6 +542,7 @@ fn zipSpaceRequired(
     archive: zip.Archive,
     controls: StandardControls,
     package: ?PackageState,
+    mode: ?PackageMode,
     counters: *integrity_run.Counters,
     progress: ?*ui.Progress,
 ) !StandardSpacePlan {
@@ -508,7 +554,7 @@ fn zipSpaceRequired(
 
     var tally: SpaceTally = .{};
     for (archive.entries) |entry| {
-        if (isStandardControl(controls.method, entry.path)) {
+        if (isStandardControl(controls.method, entry.path) or (mode != null and package_read.isNote(entry.path))) {
             if (progress) |value| try value.finishFile();
             continue;
         }
@@ -519,16 +565,9 @@ fn zipSpaceRequired(
                 return err;
             };
             scratch.free(prefix);
-            const source_binding: @FieldType(HdiffSourcePlan, "binding") = binding: {
-                const value = captureHdiffSourceBinding(io, directory, target, info.source_size, counters) catch |err| {
-                    if (err == error.Canceled or err == error.OutOfMemory or err == error.Interrupted) return err;
-                    break :binding .{ .failed = err };
-                };
-                break :binding .{ .ready = value };
-            };
-            try sources.append(allocator, .{
+            if (!packageSkips(mode, entry.path, target)) try sources.append(allocator, .{
                 .path = target,
-                .binding = source_binding,
+                .binding = try bindHdiffSource(io, directory, target, info.source_size, counters),
                 .target_size = info.target_size,
             });
             tally.addPatch(entry.zip_entry.uncompressed_size, info.target_size, authoritativeTargetMd5(package, target) != null);
@@ -538,6 +577,22 @@ fn zipSpaceRequired(
         if (progress) |value| try value.finishFile();
     }
     return .{ .required = tally.required(), .sources = try sources.toOwnedSlice(allocator) };
+}
+
+/// A patch's old file, bound for staging, or why it can't be used. Ctrl+C and running out of
+/// memory are returned as errors instead.
+fn bindHdiffSource(
+    io: std.Io,
+    directory: std.Io.Dir,
+    target: []const u8,
+    source_size: u64,
+    counters: *integrity_run.Counters,
+) !@FieldType(HdiffSourcePlan, "binding") {
+    const value = captureHdiffSourceBinding(io, directory, target, source_size, counters) catch |err| {
+        if (err == error.Canceled or err == error.OutOfMemory or err == error.Interrupted) return err;
+        return .{ .failed = err };
+    };
+    return .{ .ready = value };
 }
 
 fn captureHdiffSourceBinding(
@@ -932,6 +987,7 @@ fn tarSpaceRequired(
     io: std.Io,
     directory: std.Io.Dir,
     scan: TarScan,
+    mode: ?PackageMode,
     counters: *integrity_run.Counters,
     progress: ?*ui.Progress,
 ) !StandardSpacePlan {
@@ -943,23 +999,16 @@ fn tarSpaceRequired(
 
     var tally: SpaceTally = .{};
     for (scan.entries) |entry| {
-        if (isStandardControl(scan.controls.method, entry.path)) {
+        if (isStandardControl(scan.controls.method, entry.path) or (mode != null and package_read.isNote(entry.path))) {
             if (progress) |value| try value.finishFile();
             continue;
         }
         if (standardTargetPath(scan.controls.method, hdiff_set, entry.path)) |target| {
             const prefix = entry.hdiff_prefix orelse return error.InvalidHDiff;
             const info = try hdiff.infoPrefix(prefix);
-            const source_binding: @FieldType(HdiffSourcePlan, "binding") = binding: {
-                const value = captureHdiffSourceBinding(io, directory, target, info.source_size, counters) catch |err| {
-                    if (err == error.Canceled or err == error.OutOfMemory or err == error.Interrupted) return err;
-                    break :binding .{ .failed = err };
-                };
-                break :binding .{ .ready = value };
-            };
-            try sources.append(allocator, .{
+            if (!packageSkips(mode, entry.path, target)) try sources.append(allocator, .{
                 .path = target,
-                .binding = source_binding,
+                .binding = try bindHdiffSource(io, directory, target, info.source_size, counters),
                 .target_size = info.target_size,
             });
             tally.addPatch(entry.size, info.target_size, authoritativeTargetMd5(scan.package, target) != null);
@@ -1017,7 +1066,42 @@ fn standardPreflight(
             }
         }
     }
-    if (!try prompter_mod.confirm(options.prompter, out, options.assume_yes)) return error.Aborted;
+    if (!try prompter_mod.confirm(options.prompter, out, options.assume_yes or options.package != null)) return error.Aborted;
+}
+
+/// Package mode's answer to a package for another version: explained, never asked about.
+fn refuseOtherSource(out: *std.Io.Writer) anyerror {
+    try out.writeAll("This package was made for another version of the game, so nothing was changed. Use a package that starts from the installed version.\n");
+    try out.flush();
+    return error.Reported;
+}
+
+/// What `standardTargetPaths` gives (which checks the package's layout), without the entries
+/// package mode leaves out.
+fn packageTargetPaths(allocator: std.mem.Allocator, entries: anytype, controls: StandardControls, mode: PackageMode) ![]const []const u8 {
+    const scratch = std.heap.smp_allocator;
+    var hdiff_set = try pathSet(scratch, controls.hdiff_paths);
+    defer hdiff_set.deinit(scratch);
+    var kept: std.ArrayList([]const u8) = .empty;
+    for (entries) |entry| {
+        if (isStandardControl(controls.method, entry.path)) continue;
+        const patch_target = standardTargetPath(controls.method, hdiff_set, entry.path);
+        if (!packageSkips(mode, entry.path, patch_target)) try kept.append(allocator, patch_target orelse entry.path);
+    }
+    return kept.toOwnedSlice(allocator);
+}
+
+/// Package mode: `removals` without the paths the package also writes (all of `written`,
+/// even those it leaves out), so the new file stays and a voice file left out stays as it was.
+fn removalsNotWritten(allocator: std.mem.Allocator, removals: []const []const u8, written: []const []const u8) ![]const []const u8 {
+    const scratch = std.heap.smp_allocator;
+    var writes = try pathSet(scratch, written);
+    defer writes.deinit(scratch);
+    var kept: std.ArrayList([]const u8) = .empty;
+    for (removals) |path| {
+        if (!writes.contains(path)) try kept.append(allocator, path);
+    }
+    return kept.toOwnedSlice(allocator);
 }
 
 fn applyStandardZip(
@@ -1035,13 +1119,16 @@ fn applyStandardZip(
     var controls = readStandardZipControls(allocator, reader, archive) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     const installed = integrations.detectIdentity(allocator, io, directory_path) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     if (!options.force and !try integrations.checkSourceCompatibility(controls.source_identity, installed, out)) {
+        if (options.package != null) return refuseOtherSource(out);
         if (!try options.prompter.yesNo("Apply anyway?", false)) return error.Aborted;
     }
     const software = if (controls.source_identity orelse installed) |value| value.software else null;
     const identity = standardIdentityZip(allocator, reader, archive, installed, software) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     const package = packageStateZip(allocator, reader, archive, software) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     const verify_hashes = try standardHashVerification(package, options.verify_md5, out);
-    const target_paths = standardTargetPaths(allocator, archive.entries, controls) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    const written = standardTargetPaths(allocator, archive.entries, controls) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    const target_paths = if (options.package) |mode| try packageTargetPaths(allocator, archive.entries, controls, mode) else written;
+    if (options.package != null) controls.removals = try removalsNotWritten(allocator, controls.removals, written);
     const expected_entries: []const manifest_mod.File = if (package) |value| value.state.expected.entries else &.{};
     const path_layout = standardDestinationLayout(allocator, target_paths, controls.removals, expected_entries, builtin.target.os.tag == .windows) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     controls.removals = path_layout.effective_removals;
@@ -1053,7 +1140,7 @@ fn applyStandardZip(
     defer checking_operation.stop();
     var checking: ui.Progress = .{ .io = io, .writer = out, .label = "Checking sources", .total_files = archive.entries.len, .operation = &checking_operation };
     try checking.start();
-    const space = zipSpaceRequired(allocator, io, preflight_directory, reader, archive, controls, package, counters, &checking) catch |err| {
+    const space = zipSpaceRequired(allocator, io, preflight_directory, reader, archive, controls, package, options.package, counters, &checking) catch |err| {
         checking.abort();
         return reportApplyError(out, delta_path, directory_path, err);
     };
@@ -1066,11 +1153,12 @@ fn applyStandardZip(
     defer cleanupArchiveWorkspace(io, preflight_directory, &workspace);
     workspace.ensureDirectory("staged") catch |err| return reportApplyError(out, delta_path, directory_path, err);
     workspace.ensureDirectory("diffs") catch |err| return reportApplyError(out, delta_path, directory_path, err);
-    var stage = stageStandardZip(allocator, io, reader, archive, controls, package, space.sources, target_paths.len, directory_path, &workspace, &preflight_directory, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    var stage = stageStandardZip(allocator, io, reader, archive, controls, package, options.package, space.sources, target_paths.len, directory_path, &workspace, &preflight_directory, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     defer stage.discardGuards(io);
     var mutations = transaction.MutationSet.capture(allocator, io, preflight_directory, try stage.paths(allocator), stage.removals) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     defer mutations.deinit();
-    const had_errors = validateStandardStage(io, directory_path, &preflight_directory, &stage, package, verify_hashes, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    const had_errors = validateStandardStage(io, directory_path, &preflight_directory, &stage, package, options.package != null, verify_hashes, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    if (options.package) |mode| settlePackageStage(allocator, io, preflight_directory, mode, &stage, package, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     mutations.validateBindings(preflight_directory) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     try out.writeByte('\n');
@@ -1594,7 +1682,7 @@ fn appendGuardedTarget(
     };
 }
 
-fn stageStandardZip(allocator: std.mem.Allocator, io: std.Io, reader: *std.Io.File.Reader, archive: zip.Archive, controls: StandardControls, package: ?PackageState, source_plans: []const HdiffSourcePlan, target_count: usize, directory_path: []const u8, workspace: *transaction.Workspace, directory: *std.Io.Dir, out: *std.Io.Writer, counters: *integrity_run.Counters) !Stage {
+fn stageStandardZip(allocator: std.mem.Allocator, io: std.Io, reader: *std.Io.File.Reader, archive: zip.Archive, controls: StandardControls, package: ?PackageState, mode: ?PackageMode, source_plans: []const HdiffSourcePlan, target_count: usize, directory_path: []const u8, workspace: *transaction.Workspace, directory: *std.Io.Dir, out: *std.Io.Writer, counters: *integrity_run.Counters) !Stage {
     _ = directory_path;
     const scratch = std.heap.smp_allocator;
     var hdiff_set = try pathSet(scratch, controls.hdiff_paths);
@@ -1606,18 +1694,20 @@ fn stageStandardZip(allocator: std.mem.Allocator, io: std.Io, reader: *std.Io.Fi
     var progress: ui.Progress = .{ .io = io, .writer = out, .label = "Staging", .total_files = target_count, .show_speed = true, .operation = &operation };
     try progress.start();
     errdefer progress.abort();
-    var errors: u64 = 0;
+    var failures: std.ArrayList(StageFailure) = .empty;
     for (archive.entries) |entry| {
         if (isStandardControl(controls.method, entry.path)) continue;
-        stageZipEntry(allocator, io, reader, entry, standardTargetPath(controls.method, hdiff_set, entry.path), package, source_plans, workspace, directory, &targets, &progress, counters) catch |err| {
+        const patch_target = standardTargetPath(controls.method, hdiff_set, entry.path);
+        if (try skipPackageEntry(allocator, mode, entry.path, patch_target)) continue;
+        stageZipEntry(allocator, io, reader, entry, patch_target, package, source_plans, workspace, directory, &targets, &progress, counters) catch |err| {
             if (err == error.Interrupted or err == error.Canceled or err == error.OutOfMemory) return err;
-            errors += 1;
+            try failures.append(allocator, .{ .path = patch_target orelse entry.path, .err = err });
             try progress.fileError("Staging", entry.path, err);
         };
         try progress.finishFile();
     }
     try progress.finish();
-    var stage: Stage = .{ .targets = try targets.toOwnedSlice(allocator), .removals = controls.removals, .errors = errors };
+    var stage: Stage = .{ .targets = try targets.toOwnedSlice(allocator), .removals = controls.removals, .errors = failures.items.len, .failures = failures.items };
     errdefer stage.discardGuards(io);
     try validateStageLayout(stage);
     return stage;
@@ -1733,10 +1823,13 @@ fn applyStandardTar(
     try checking.finish();
 
     if (!options.force and !try integrations.checkSourceCompatibility(scan.controls.source_identity, scan.identity.installed, out)) {
+        if (options.package != null) return refuseOtherSource(out);
         if (!try options.prompter.yesNo("Apply anyway?", false)) return error.Aborted;
     }
     const verify_hashes = try standardHashVerification(scan.package, options.verify_md5, out);
-    const target_paths = standardTargetPaths(allocator, scan.entries, scan.controls) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    const written = standardTargetPaths(allocator, scan.entries, scan.controls) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    const target_paths = if (options.package) |mode| try packageTargetPaths(allocator, scan.entries, scan.controls, mode) else written;
+    if (options.package != null) scan.controls.removals = try removalsNotWritten(allocator, scan.controls.removals, written);
     const expected_entries: []const manifest_mod.File = if (scan.package) |value| value.state.expected.entries else &.{};
     const path_layout = standardDestinationLayout(allocator, target_paths, scan.controls.removals, expected_entries, builtin.target.os.tag == .windows) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     scan.controls.removals = path_layout.effective_removals;
@@ -1746,7 +1839,7 @@ fn applyStandardTar(
     defer preflight_directory.close(io);
     checking = .{ .io = io, .writer = out, .label = "Checking sources", .total_files = scan.entries.len, .operation = &checking_operation };
     try checking.start();
-    const space = tarSpaceRequired(allocator, io, preflight_directory, scan, counters, &checking) catch |err| {
+    const space = tarSpaceRequired(allocator, io, preflight_directory, scan, options.package, counters, &checking) catch |err| {
         checking.abort();
         return reportApplyError(out, delta_path, directory_path, err);
     };
@@ -1760,11 +1853,12 @@ fn applyStandardTar(
     workspace.ensureDirectory("staged") catch |err| return reportApplyError(out, delta_path, directory_path, err);
     workspace.ensureDirectory("diffs") catch |err| return reportApplyError(out, delta_path, directory_path, err);
 
-    var stage = stageStandardTar(allocator, io, archive_file, archive_size, directory_path, &workspace, &preflight_directory, scan, space.sources, target_paths.len, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    var stage = stageStandardTar(allocator, io, archive_file, archive_size, directory_path, &workspace, &preflight_directory, scan, options.package, space.sources, target_paths.len, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     defer stage.discardGuards(io);
     var mutations = transaction.MutationSet.capture(allocator, io, preflight_directory, try stage.paths(allocator), stage.removals) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     defer mutations.deinit();
-    const had_errors = validateStandardStage(io, directory_path, &preflight_directory, &stage, scan.package, verify_hashes, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    const had_errors = validateStandardStage(io, directory_path, &preflight_directory, &stage, scan.package, options.package != null, verify_hashes, out, counters) catch |err| return reportApplyError(out, delta_path, directory_path, err);
+    if (options.package) |mode| settlePackageStage(allocator, io, preflight_directory, mode, &stage, scan.package, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     mutations.validateBindings(preflight_directory) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, out) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     try out.writeByte('\n');
@@ -1780,6 +1874,7 @@ fn stageStandardTar(
     workspace: *transaction.Workspace,
     directory: *std.Io.Dir,
     scan: TarScan,
+    mode: ?PackageMode,
     source_plans: []const HdiffSourcePlan,
     target_count: usize,
     out: *std.Io.Writer,
@@ -1804,7 +1899,7 @@ fn stageStandardTar(
     errdefer progress.abort();
 
     var entry_index: usize = 0;
-    var errors: u64 = 0;
+    var failures: std.ArrayList(StageFailure) = .empty;
     while (try stream.next()) |file| {
         const audit_file = (try audit_stream.next()) orelse return error.InvalidDeltaLayout;
         if (file.kind != audit_file.kind or
@@ -1835,14 +1930,15 @@ fn stageStandardTar(
         }
         archive_md5 = scan_md5;
 
-        if (isStandardControl(scan.controls.method, file.name)) {
+        const patch_target = standardTargetPath(scan.controls.method, hdiff_set, planned.path);
+        if (isStandardControl(scan.controls.method, file.name) or try skipPackageEntry(allocator, mode, planned.path, patch_target)) {
             try stream.discardCurrent(file);
             continue;
         }
 
-        stageTarEntry(allocator, io, archive_file, archive_size, stream, file, planned.path, archive_md5, standardTargetPath(scan.controls.method, hdiff_set, planned.path), scan.package, source_plans, workspace, directory, &targets, &progress, counters) catch |err| {
+        stageTarEntry(allocator, io, archive_file, archive_size, stream, file, planned.path, archive_md5, patch_target, scan.package, source_plans, workspace, directory, &targets, &progress, counters) catch |err| {
             if (err == error.Interrupted or err == error.Canceled or err == error.OutOfMemory) return err;
-            errors += 1;
+            try failures.append(allocator, .{ .path = patch_target orelse planned.path, .err = err });
             try progress.fileError("Staging", planned.path, err);
         };
         try progress.finishFile();
@@ -1851,7 +1947,7 @@ fn stageStandardTar(
     if (try audit_stream.next() != null) return error.InvalidDeltaLayout;
     try progress.finish();
 
-    var stage: Stage = .{ .targets = try targets.toOwnedSlice(allocator), .removals = scan.controls.removals, .errors = errors };
+    var stage: Stage = .{ .targets = try targets.toOwnedSlice(allocator), .removals = scan.controls.removals, .errors = failures.items.len, .failures = failures.items };
     errdefer stage.discardGuards(io);
     try validateStageLayout(stage);
     return stage;
@@ -2036,7 +2132,9 @@ fn verifyGuardedStageTargetTwice(
     );
 }
 
-fn validateStandardStage(io: std.Io, directory_path: []const u8, directory: *std.Io.Dir, stage: *const Stage, package: ?PackageState, verify_md5: bool, out: *std.Io.Writer, counters: *integrity_run.Counters) !bool {
+/// With `package_mode`, the files the package doesn't write aren't checked, and the files it
+/// writes are checked against its lists by `settlePackageStage` instead.
+fn validateStandardStage(io: std.Io, directory_path: []const u8, directory: *std.Io.Dir, stage: *const Stage, package: ?PackageState, package_mode: bool, verify_md5: bool, out: *std.Io.Writer, counters: *integrity_run.Counters) !bool {
     var had_errors = false;
     const expected = if (package) |value| value.state else null;
     const scratch = std.heap.smp_allocator;
@@ -2055,7 +2153,7 @@ fn validateStandardStage(io: std.Io, directory_path: []const u8, directory: *std
         try requireGuardedStageBinding(io, directory.*, target.work_rel, guarded, target.size);
     }
 
-    if (expected) |state| {
+    if (expected) |state| if (!package_mode) {
         for (stage.removals) |path| {
             if (state.expected.contains(path)) {
                 had_errors = true;
@@ -2090,7 +2188,7 @@ fn validateStandardStage(io: std.Io, directory_path: []const u8, directory: *std
             try verify_progress.finishFile();
         }
         try verify_progress.finish();
-    }
+    };
 
     // staged-output reread unconditional; -v adds untouched-file checks
     var verification: ui.Operation = .{ .io = io, .writer = out };
@@ -2117,11 +2215,7 @@ fn validateStandardStage(io: std.Io, directory_path: []const u8, directory: *std
 
 fn checkStandardEntry(io: std.Io, live: std.Io.Dir, stage: *const Stage, state: integrations.State, target_index: ?usize, entry: manifest_mod.File, verify_md5: bool, progress: *ui.Progress) !void {
     if (target_index) |index| {
-        const target = stage.targets[index];
-        if (target.size != entry.size) return error.SizeMismatch;
-        if (state.digest_authority == .authoritative and
-            !std.mem.eql(u8, &target.md5, &entry.md5))
-            return error.Md5Mismatch;
+        try checkStagedTarget(stage.targets[index], state, entry);
     } else {
         const stat = live.statFile(io, entry.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return error.SourcePathConflict,
@@ -2134,6 +2228,90 @@ fn checkStandardEntry(io: std.Io, live: std.Io.Dir, stage: *const Stage, state: 
             if (!std.mem.eql(u8, &actual.md5, &entry.md5)) return error.SourcePathConflict;
         }
     }
+}
+
+/// A built file against its row in the package's file lists.
+fn checkStagedTarget(target: Target, state: integrations.State, entry: manifest_mod.File) !void {
+    if (target.size != entry.size) return error.SizeMismatch;
+    if (state.digest_authority == .authoritative and
+        !std.mem.eql(u8, &target.md5, &entry.md5))
+        return error.Md5Mismatch;
+}
+
+/// Package mode, right before the swap: each built file is checked against the package's file
+/// lists. A game file that failed to build or check stops the update with nothing changed
+/// (explained, `error.Reported`). A voice file that failed is left as it was: listed in
+/// `skipped_voice`, and taken out of the stage (and `mutations`) so it isn't swapped in.
+fn settlePackageStage(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    directory: std.Io.Dir,
+    mode: PackageMode,
+    stage: *Stage,
+    package: ?PackageState,
+    mutations: *transaction.MutationSet,
+    out: *std.Io.Writer,
+) !void {
+    var failures: std.ArrayList(StageFailure) = .empty;
+    try failures.appendSlice(allocator, stage.failures);
+    if (package) |value| for (stage.targets) |target| {
+        const entry = value.state.expected.find(target.path) orelse continue;
+        checkStagedTarget(target, value.state, entry) catch |err| try failures.append(allocator, .{ .path = target.path, .err = err });
+    };
+
+    var game_failures: usize = 0;
+    for (failures.items) |failure| {
+        if (!mode.voice_paths.contains(failure.path)) game_failures += 1;
+    }
+    if (game_failures != 0) {
+        if (game_failures == 1)
+            try out.writeAll("1 game file from this package failed its checks:\n")
+        else
+            try out.print("{d} game files from this package failed their checks:\n", .{game_failures});
+        for (failures.items) |failure| {
+            if (mode.voice_paths.contains(failure.path)) continue;
+            try out.print("  {s}: ", .{failure.path});
+            try writePackageFailure(out, failure.err);
+            try out.writeByte('\n');
+        }
+        try out.writeAll("Nothing was changed. The package may be damaged: download it again.\n");
+        try out.flush();
+        return error.Reported;
+    }
+
+    var failed: std.StringHashMapUnmanaged(void) = .empty;
+    for (failures.items) |failure| {
+        try mode.skipped_voice.append(allocator, failure.path);
+        try failed.put(allocator, failure.path, {});
+    }
+    stage.errors = 0;
+    stage.failures = &.{};
+    var kept: usize = 0;
+    for (stage.targets) |*target| {
+        if (failed.contains(target.path)) {
+            try target.discard(io);
+            continue;
+        }
+        stage.targets[kept] = target.*;
+        kept += 1;
+    }
+    if (kept == stage.targets.len) return;
+    stage.targets = stage.targets[0..kept];
+    // The swap must name exactly the files it puts in place. The old set's handles are
+    // closed first, and it's left empty in case capturing again fails.
+    mutations.deinit();
+    mutations.* = .{ .allocator = allocator, .io = io };
+    mutations.* = try transaction.MutationSet.capture(allocator, io, directory, try stage.paths(allocator), stage.removals);
+}
+
+/// Why a built package file failed, in plain words.
+fn writePackageFailure(out: *std.Io.Writer, err: anyerror) !void {
+    try out.writeAll(switch (err) {
+        error.Md5Mismatch, error.SizeMismatch, error.HDiffOutputHashFailed => "the new file isn't what the package's file lists say",
+        error.SourcePathConflict => "the game's file isn't the one the patch was made from",
+        error.HDiffApplyFailed, error.InvalidHDiff, error.InvalidHDiffMemoryRequirement => "the patch couldn't be applied",
+        else => return reasons.writeInline(out, err),
+    });
 }
 
 fn reportApplyError(out: *std.Io.Writer, delta_path: []const u8, directory_path: []const u8, err: anyerror) anyerror {
@@ -3077,17 +3255,17 @@ test "archive stage verification remains bound to retained target guards" {
     const package = testingPackageState(.zzz, .{ .entries = entries, .map = map }, true);
     var output: std.Io.Writer.Allocating = .init(allocator);
     var integrity_counters: integrity_run.Counters = .{};
-    try std.testing.expect(!try validateStandardStage(io, root, &tmp.dir, &stage, package, true, &output.writer, &integrity_counters));
+    try std.testing.expect(!try validateStandardStage(io, root, &tmp.dir, &stage, package, false, true, &output.writer, &integrity_counters));
 
     try guarded.writePositionalAll(io, "2", 0);
     try guarded.sync(io);
     try std.testing.expectError(
         error.Md5Mismatch,
-        validateStandardStage(io, root, &tmp.dir, &stage, package, false, &output.writer, &integrity_counters),
+        validateStandardStage(io, root, &tmp.dir, &stage, package, false, false, &output.writer, &integrity_counters),
     );
     try guarded.writePositionalAll(io, "1", 0);
     try guarded.sync(io);
-    try std.testing.expect(!try validateStandardStage(io, root, &tmp.dir, &stage, package, false, &output.writer, &integrity_counters));
+    try std.testing.expect(!try validateStandardStage(io, root, &tmp.dir, &stage, package, false, false, &output.writer, &integrity_counters));
 
     var observed: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), try guarded.readPositionalAll(io, &observed, 0));
@@ -3098,7 +3276,7 @@ test "archive stage verification remains bound to retained target guards" {
         try tmp.dir.writeFile(io, .{ .sub_path = "work/staged/core.bin", .data = "sentinel" });
         try std.testing.expectError(
             error.StagingBindingChanged,
-            validateStandardStage(io, root, &tmp.dir, &stage, package, true, &output.writer, &integrity_counters),
+            validateStandardStage(io, root, &tmp.dir, &stage, package, false, true, &output.writer, &integrity_counters),
         );
         const sentinel = try tmp.dir.readFileAlloc(io, "work/staged/core.bin", allocator, .limited(16));
         try std.testing.expectEqualStrings("sentinel", sentinel);
@@ -3137,7 +3315,7 @@ test "HDiff reports a stale manifest deletion as an error" {
     defer directory.close(io);
     var output: std.Io.Writer.Allocating = .init(allocator);
     var integrity_counters: integrity_run.Counters = .{};
-    try std.testing.expect(try validateStandardStage(io, root, &directory, &stage, package, true, &output.writer, &integrity_counters));
+    try std.testing.expect(try validateStandardStage(io, root, &directory, &stage, package, false, true, &output.writer, &integrity_counters));
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "Manifest still lists removed file: kept.bin") != null);
 }
 
@@ -3267,7 +3445,7 @@ test "HDiff ZIP space requirement includes bounded retry and independent reconst
     const controls = try readStandardZipControls(allocator, &reader, archive);
     try std.testing.expectEqual(StandardMethod.hdiff, controls.method);
     var counters: integrity_run.Counters = .{};
-    const space = try zipSpaceRequired(allocator, io, tmp.dir, &reader, archive, controls, null, &counters, null);
+    const space = try zipSpaceRequired(allocator, io, tmp.dir, &reader, archive, controls, null, null, &counters, null);
     try std.testing.expectEqual(@as(u64, patch.len * 2 + 4 * 4), space.required);
 }
 
@@ -3302,7 +3480,7 @@ test "HDiff tar.zst scan includes bounded retry and independent reconstruction s
     try std.testing.expectEqual(@as(usize, 1), scan.controls.hdiff_paths.len);
     try std.testing.expectEqualStrings("a", scan.controls.hdiff_paths[0]);
     for (scan.entries) |entry| try std.testing.expect(entry.scan_md5 != null);
-    const space = try tarSpaceRequired(allocator, io, tmp.dir, scan, &counters, null);
+    const space = try tarSpaceRequired(allocator, io, tmp.dir, scan, null, &counters, null);
     try std.testing.expectEqual(@as(u64, patch.len * 2 + 4 * 4), space.required);
 }
 
@@ -3335,7 +3513,7 @@ test "space required counts each staged file once, plus the largest file's extra
         const archive = try zip.readCentral(allocator, &reader);
         const controls = try readStandardZipControls(allocator, &reader, archive);
         var counters: integrity_run.Counters = .{};
-        const space = try zipSpaceRequired(allocator, io, tmp.dir, &reader, archive, controls, null, &counters, null);
+        const space = try zipSpaceRequired(allocator, io, tmp.dir, &reader, archive, controls, null, null, &counters, null);
         try std.testing.expectEqual(@as(u64, 40 + 30), space.required);
     }
 
@@ -3358,7 +3536,7 @@ test "space required counts each staged file once, plus the largest file's extra
         const archive_size = (try archive_file.stat(io)).size;
         var counters: integrity_run.Counters = .{};
         const scan = try scanStandardTar(allocator, io, archive_file, archive_size, root, &counters, null);
-        const space = try tarSpaceRequired(allocator, io, tmp.dir, scan, &counters, null);
+        const space = try tarSpaceRequired(allocator, io, tmp.dir, scan, null, &counters, null);
         try std.testing.expectEqual(@as(u64, 40 + 30), space.required);
     }
 }

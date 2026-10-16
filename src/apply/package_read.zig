@@ -42,6 +42,9 @@ pub const Info = struct {
     source_version: ?[]const u8,
     misfits: []const Misfit,
     space_required: u64,
+    /// Its `pkg_version` and `Audio_*_pkg_version` files, whichever it has: what
+    /// `packageVoicePaths` needs when it's applied.
+    manifests: []const manifest_mod.MetadataFile,
 };
 
 pub const VersionSource = enum { version_info, resources_assets };
@@ -173,6 +176,26 @@ pub fn voiceManifests(
             try files.append(allocator, file);
     }
     return files.toOwnedSlice(allocator);
+}
+
+/// The voice-pack files of a package whose own lists are `manifests` (`Info.manifests`),
+/// applied to the game in `directory` as it is now: the game's lists stand in for a family
+/// the package lacks, and are read only then. The keys are allocated with `allocator`.
+pub fn packageVoicePaths(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    directory: []const u8,
+    software: ?integrations.Software,
+    manifests: []const manifest_mod.MetadataFile,
+) !std.StringHashMapUnmanaged(void) {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const before: []const manifest_mod.MetadataFile = if (hasMainList(manifests) and hasAudioList(manifests))
+        &.{}
+    else
+        try gameManifests(scratch, io, directory, software);
+    return voicePaths(allocator, try voiceManifests(scratch, manifests, before));
 }
 
 /// The game's own file lists (for Zenless Zone Zero, `pkg_version` and its
@@ -486,6 +509,7 @@ fn describe(
             null,
         .misfits = misfits.items,
         .space_required = tally.required(),
+        .manifests = contents.manifests,
     };
 }
 
@@ -722,10 +746,16 @@ fn copySummary(allocator: std.mem.Allocator, summary: Summary) !Summary {
             misfit_copy.* = misfit;
             misfit_copy.path = try allocator.dupe(u8, misfit.path);
         }
+        const manifests = try allocator.alloc(manifest_mod.MetadataFile, info.manifests.len);
+        for (info.manifests, manifests) |file, *file_copy| file_copy.* = .{
+            .path = try allocator.dupe(u8, file.path),
+            .bytes = try allocator.dupe(u8, file.bytes),
+        };
         copy.* = info;
         copy.path = try allocator.dupe(u8, info.path);
         copy.source_version = if (info.source_version) |version| try allocator.dupe(u8, version) else null;
         copy.misfits = misfits;
+        copy.manifests = manifests;
     }
     return .{
         .packages = packages,
@@ -742,12 +772,14 @@ const resources_333 = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.3\"}";
 const resources_334 = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.4\"}";
 const resources_335 = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.5\"}";
 
-fn testRoot(a: std.mem.Allocator, sub_path: []const u8) ![]const u8 {
+// The test helpers below are pub so package.zig's tests can use them too.
+
+pub fn testRoot(a: std.mem.Allocator, sub_path: []const u8) ![]const u8 {
     return std.fs.path.join(a, &.{ ".zig-cache", "tmp", sub_path });
 }
 
 /// A `game` folder Zift recognises as Zenless Zone Zero CNBetaWin3.3.3, plus `files`.
-fn writeGame(a: std.mem.Allocator, io: std.Io, tmp: std.Io.Dir, files: []const zift_testing.File) !void {
+pub fn writeGame(a: std.mem.Allocator, io: std.Io, tmp: std.Io.Dir, files: []const zift_testing.File) !void {
     try tmp.createDirPath(io, "game/ZenlessZoneZeroBeta_Data");
     try tmp.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta.exe", .data = "exe" });
     try tmp.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta_Data/resources.assets", .data = resources_333 });
@@ -758,12 +790,12 @@ fn writeGame(a: std.mem.Allocator, io: std.Io, tmp: std.Io.Dir, files: []const z
     }
 }
 
-fn packagePath(a: std.mem.Allocator, root_path: []const u8, name: []const u8, format: zift_testing.PackageFormat) ![]const u8 {
+pub fn packagePath(a: std.mem.Allocator, root_path: []const u8, name: []const u8, format: zift_testing.PackageFormat) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/{s}{s}", .{ root_path, name, if (format == .zip) ".zip" else ".tar.zst" });
 }
 
 /// Every file and folder under `sub_path`, with each file's contents, sorted: to show nothing changed.
-fn snapshot(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) ![]const u8 {
+pub fn snapshot(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) ![]const u8 {
     var folder = try dir.openDir(io, sub_path, .{ .iterate = true });
     defer folder.close(io);
     var walker = try folder.walk(a);
@@ -808,7 +840,7 @@ fn entrySize(a: std.mem.Allocator, io: std.Io, path: []const u8, format: zift_te
 }
 
 /// A pkg_version row for `path` holding `data`.
-fn manifestRow(a: std.mem.Allocator, path: []const u8, data: []const u8) ![]u8 {
+pub fn manifestRow(a: std.mem.Allocator, path: []const u8, data: []const u8) ![]u8 {
     var digest: [16]u8 = undefined;
     std.crypto.hash.Md5.hash(data, &digest, .{});
     return std.fmt.allocPrint(a, "{{\"remoteName\": \"{s}\", \"md5\": \"{x}\", \"fileSize\": {d}}}\n", .{ path, digest, data.len });
