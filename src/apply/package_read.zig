@@ -21,8 +21,8 @@ pub const Kind = enum { zip, tar_zstd };
 
 pub const Misfit = struct {
     path: []const u8,
-    /// Listed in an Audio_*_pkg_version and not in pkg_version (the package's manifests,
-    /// or the game's when the package has none).
+    /// Listed in an Audio_*_pkg_version and not in pkg_version. Each list comes from the
+    /// package when it has one, else from the game as the earlier packages leave it.
     voice: bool,
     expected_size: u64,
     /// Null when the file is missing.
@@ -48,6 +48,8 @@ pub const VersionSource = enum { version_info, resources_assets };
 
 pub const Summary = struct {
     packages: []const Info,
+    /// From the last package that states the version (`version_info`) or changes it
+    /// (`resources.assets`): a later package's change beats an earlier `version_info`.
     target_version: []const u8,
     version_from: VersionSource,
     /// The largest single package's need: they apply one after another.
@@ -67,12 +69,15 @@ pub const ReadRequest = struct {
 };
 
 /// Reads every package in `request.paths` against the game in `request.directory` and
-/// changes nothing. When the version can only come from a patched `resources.assets`, the
-/// patch is applied to a copy in a work folder in the game folder, which is removed again.
+/// changes nothing. The version comes from the last package that states it
+/// (`version_info`) or changes it (`resources.assets`). A changed `resources.assets` is
+/// built as a copy in a work folder in the game folder, which is removed again; with
+/// `check_fit` off, a change the game's file already has is skipped.
 /// Errors: `error.NotAnUpdatePackage`, `error.PackageDamaged`, `error.PackageVersionUnknown`,
 /// `error.SamePackageTwice`, and `error.SourcePreflightFailed` when that `resources.assets`
-/// patch doesn't fit the game's file. Progress ("Reading") goes to `request.out`.
-/// Everything returned is allocated with `allocator`.
+/// patch doesn't fit the game's file. Errors reading the game's file lists are returned as
+/// they are. Progress ("Reading") goes to `request.out`. Everything returned is allocated
+/// with `allocator`.
 pub fn read(allocator: std.mem.Allocator, io: std.Io, request: ReadRequest) !Summary {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -98,11 +103,12 @@ pub fn read(allocator: std.mem.Allocator, io: std.Io, request: ReadRequest) !Sum
     const contents = try scratch.alloc(Contents, packages.len);
     const infos = try scratch.alloc(Info, packages.len);
     var left: Left = .empty;
+    var lists: GameLists = .{ .io = io, .directory = request.directory, .software = if (installed) |value| value.software else null };
     var space: u64 = 0;
     for (packages, contents, infos, 0..) |package, *content, *info, index| {
         setFailed(request, index);
         content.* = try readContents(scratch, io, package, request.directory, installed, request.out);
-        info.* = try describe(scratch, io, game, request.directory, package, content.*, &left, request.check_fit);
+        info.* = try describe(scratch, io, game, package, content.*, contents[0..index], &left, &lists, request.check_fit);
         space = @max(space, info.space_required);
     }
     const target = try targetVersion(scratch, io, game, request, packages, contents);
@@ -122,7 +128,7 @@ pub fn voicePaths(allocator: std.mem.Allocator, manifests: []const manifest_mod.
     const scratch = arena.allocator();
     var main: std.StringHashMapUnmanaged(void) = .empty;
     for (manifests) |file| {
-        if (!std.mem.eql(u8, file.path, "pkg_version") or isBlank(file.bytes)) continue;
+        if (!isMainList(file.path) or isBlank(file.bytes)) continue;
         for ((try pkg_version.parse(scratch, file.bytes)).entries) |entry| try main.put(scratch, entry.path, {});
     }
 
@@ -144,6 +150,42 @@ pub fn voicePaths(allocator: std.mem.Allocator, manifests: []const manifest_mod.
         }
     }
     return voice;
+}
+
+/// The file lists that decide which files are voice-pack files, one family at a time: the
+/// package's `pkg_version` when it has one, else `before`'s; the package's
+/// `Audio_*_pkg_version` files when it has any, else `before`'s. `before` is the game's lists
+/// (`gameManifests`) as any earlier packages leave them. Pass the result to `voicePaths`.
+pub fn voiceManifests(
+    allocator: std.mem.Allocator,
+    package: []const manifest_mod.MetadataFile,
+    before: []const manifest_mod.MetadataFile,
+) ![]const manifest_mod.MetadataFile {
+    const has_main = hasMainList(package);
+    const has_audio = hasAudioList(package);
+    var files: std.ArrayList(manifest_mod.MetadataFile) = .empty;
+    errdefer files.deinit(allocator);
+    for (package) |file| {
+        if (isMainList(file.path) or pkg_version.isAudioPkgVersion(file.path)) try files.append(allocator, file);
+    }
+    for (before) |file| {
+        if ((isMainList(file.path) and !has_main) or (pkg_version.isAudioPkgVersion(file.path) and !has_audio))
+            try files.append(allocator, file);
+    }
+    return files.toOwnedSlice(allocator);
+}
+
+/// The game's own file lists (for Zenless Zone Zero, `pkg_version` and its
+/// `Audio_*_pkg_version` files), for the software Zift detected there. None when the software
+/// is unknown or the game has no `pkg_version`; lists that can't be read are an error.
+pub fn gameManifests(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    directory: []const u8,
+    software: ?integrations.Software,
+) ![]const manifest_mod.MetadataFile {
+    const state = try integrations.loadExpected(allocator, io, software orelse return &.{}, directory);
+    return if (state) |value| value.metadata else &.{};
 }
 
 /// HPack's notes, which aren't game files: `README.txt`, and anything under `.Gale/`.
@@ -173,6 +215,8 @@ const Contents = struct {
     entries: []const Entry,
     /// Its manifests, when it has a pkg_version.
     package: ?archive.PackageState,
+    /// Its `pkg_version` and `Audio_*_pkg_version` files, whichever it has.
+    manifests: []const manifest_mod.MetadataFile,
     version_info: ?[]const u8,
     /// A ZIP's file list, to unpack an entry again.
     central: ?zip.Archive,
@@ -218,6 +262,10 @@ fn readContents(
     }) catch |err| return packageError(err);
     // Every listed patch has its `.hdiff`, and no path is written twice.
     _ = archive.standardTargetPaths(scratch, contents.entries, contents.controls) catch |err| return packageError(err);
+    // Lists Zift didn't load as the package's manifests (it has no pkg_version) are checked here.
+    if (contents.package == null) for (contents.manifests) |file| {
+        if (!isBlank(file.bytes)) _ = pkg_version.parse(scratch, file.bytes) catch |err| return packageError(err);
+    };
     return contents;
 }
 
@@ -245,10 +293,15 @@ fn readTar(
     for (scan.entries, entries) |scanned, *entry| {
         entry.* = .{ .path = scanned.path, .size = scanned.size, .hdiff_prefix = scanned.hdiff_prefix };
     }
+    var manifests: std.ArrayList(manifest_mod.MetadataFile) = .empty;
+    for (scan.metadata) |file| {
+        if (pkg_version.isPkgVersionFamily(file.path)) try manifests.append(scratch, file);
+    }
     return .{
         .controls = scan.controls,
         .entries = entries,
         .package = scan.package,
+        .manifests = manifests.items,
         .version_info = if (scan.identity.target_version) |version| version.full else null,
         .central = null,
     };
@@ -295,6 +348,7 @@ fn readZip(
     const state = try archive.packageStateZip(scratch, &reader, central, software);
     const listed = try archive.pathSet(scratch, controls.hdiff_paths);
     const entries = try scratch.alloc(Entry, central.entries.len);
+    var manifests: std.ArrayList(manifest_mod.MetadataFile) = .empty;
     for (central.entries, entries) |zipped, *entry| {
         entry.* = .{
             .path = zipped.path,
@@ -304,11 +358,16 @@ fn readZip(
             else
                 null,
         };
+        if (pkg_version.isPkgVersionFamily(zipped.path)) try manifests.append(scratch, .{
+            .path = zipped.path,
+            .bytes = try zip.extractEntryAlloc(scratch, &reader, zipped, 128 * 1024 * 1024),
+        });
     }
     return .{
         .controls = controls,
         .entries = entries,
         .package = state,
+        .manifests = manifests.items,
         .version_info = if (identity.target_version) |version| version.full else null,
         .central = central,
     };
@@ -354,10 +413,11 @@ fn describe(
     scratch: std.mem.Allocator,
     io: std.Io,
     game: std.Io.Dir,
-    directory: []const u8,
     package: Package,
     contents: Contents,
+    earlier: []const Contents,
     left: *Left,
+    lists: *GameLists,
     check_fit: bool,
 ) !Info {
     const Written = struct { path: []const u8, size: u64 };
@@ -395,7 +455,12 @@ fn describe(
         }
     }
     if (misfits.items.len != 0) {
-        const voice = try voiceSet(scratch, io, contents, directory);
+        // The game's lists are read only when the package lacks one of its own.
+        const before: []const manifest_mod.MetadataFile = if (hasMainList(contents.manifests) and hasAudioList(contents.manifests))
+            &.{}
+        else
+            try manifestsBefore(scratch, try lists.files(scratch), earlier);
+        const voice = try voicePaths(scratch, try voiceManifests(scratch, contents.manifests, before));
         for (misfits.items) |*misfit| misfit.voice = voice.contains(misfit.path);
     }
 
@@ -438,18 +503,51 @@ fn sizeBefore(io: std.Io, game: std.Io.Dir, left: Left, path: []const u8) !?u64 
     return if (stat.kind == .file) stat.size else null;
 }
 
-/// The voice-pack files by the package's manifests, or the game's when the package has
-/// none. Game manifests that can't be read classify nothing.
-fn voiceSet(scratch: std.mem.Allocator, io: std.Io, contents: Contents, directory: []const u8) !std.StringHashMapUnmanaged(void) {
-    if (contents.package) |package| return voicePaths(scratch, package.state.metadata);
-    const state = integrations.loadExpected(scratch, io, .zzz, directory) catch |err|
-        return if (keepsWords(err)) err else .empty;
-    return voicePaths(scratch, (state orelse return .empty).metadata) catch |err|
-        return if (keepsWords(err)) err else .empty;
+/// The game's own file lists, read the first time a package needs them.
+const GameLists = struct {
+    io: std.Io,
+    directory: []const u8,
+    software: ?integrations.Software,
+    loaded: ?[]const manifest_mod.MetadataFile = null,
+
+    fn files(self: *GameLists, scratch: std.mem.Allocator) ![]const manifest_mod.MetadataFile {
+        if (self.loaded == null) self.loaded = try gameManifests(scratch, self.io, self.directory, self.software);
+        return self.loaded.?;
+    }
+};
+
+/// The game's file lists once the earlier packages are applied: each list an earlier
+/// package carries takes the place of the game's of the same name.
+fn manifestsBefore(
+    scratch: std.mem.Allocator,
+    game_files: []const manifest_mod.MetadataFile,
+    earlier: []const Contents,
+) ![]const manifest_mod.MetadataFile {
+    var files: std.ArrayList(manifest_mod.MetadataFile) = .empty;
+    try files.appendSlice(scratch, game_files);
+    for (earlier) |contents| for (contents.manifests) |file| {
+        for (files.items) |*have| {
+            if (std.mem.eql(u8, have.path, file.path)) {
+                have.* = file;
+                break;
+            }
+        } else try files.append(scratch, file);
+    };
+    return files.items;
 }
 
-fn keepsWords(err: anyerror) bool {
-    return err == error.OutOfMemory or err == error.Interrupted or err == error.Canceled;
+fn isMainList(path: []const u8) bool {
+    return std.mem.eql(u8, path, "pkg_version");
+}
+
+fn hasMainList(files: []const manifest_mod.MetadataFile) bool {
+    for (files) |file| if (isMainList(file.path)) return true;
+    return false;
+}
+
+fn hasAudioList(files: []const manifest_mod.MetadataFile) bool {
+    for (files) |file| if (pkg_version.isAudioPkgVersion(file.path)) return true;
+    return false;
 }
 
 fn isBlank(bytes: []const u8) bool {
@@ -458,8 +556,9 @@ fn isBlank(bytes: []const u8) bool {
 
 const Target = struct { full: []const u8, from: VersionSource };
 
-/// The version the packages lead to: from the last package that names it in `version_info`
-/// or changes `resources.assets`.
+/// The version the packages lead to: from the last package that states it (`version_info`)
+/// or changes it (`resources.assets`), so a later package's change beats an earlier
+/// `version_info`.
 fn targetVersion(
     scratch: std.mem.Allocator,
     io: std.Io,
@@ -511,7 +610,8 @@ fn isResourcesAssets(path: []const u8) bool {
 
 /// Applies each package's change to `target` (a `resources.assets`) in turn, starting from
 /// the game's file, to copies in a work folder in the game folder, and reads the version the
-/// result names. The work folder is removed again.
+/// result names. The work folder is removed again. With `check_fit` off, a patch the file
+/// doesn't fit is taken as already applied.
 fn patchedVersion(
     scratch: std.mem.Allocator,
     io: std.Io,
@@ -535,20 +635,30 @@ fn patchedVersion(
         const name = try std.fmt.allocPrint(scratch, "{s}/resources-{d}", .{ workspace.name, index });
         const result = try std.fs.path.join(scratch, &.{ request.directory, name });
         if (change.patch) |patch| {
+            // A patch fits only the exact file it was made from. While a cut-short swap is
+            // finished (`check_fit` off), the game's file may already have this change: then
+            // the step is skipped and the file read as it is.
+            const fits = if (std.Io.Dir.cwd().statFile(io, current, .{})) |source|
+                source.size == patch.source_size
+            else |err| switch (err) {
+                error.FileNotFound, error.NotDir => false,
+                else => |e| return e,
+            };
+            if (!fits) {
+                if (!request.check_fit) continue;
+                return error.SourcePreflightFailed;
+            }
             const diff_name = try std.fmt.allocPrint(scratch, "{s}.hdiff", .{name});
             const diff = try std.fs.path.join(scratch, &.{ request.directory, diff_name });
             try made.append(scratch, diff_name);
             try unpack(scratch, io, package, content, change.entry.path, diff);
-            // A patch fits only the exact file it was made from.
-            const source = std.Io.Dir.cwd().statFile(io, current, .{}) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => return error.SourcePreflightFailed,
-                else => |e| return e,
-            };
-            if (source.size != patch.source_size) return error.SourcePreflightFailed;
             try made.append(scratch, name);
             var progress: hdiff.Progress = .{};
-            hdiff.applyAt(scratch, io, current, diff, 0, change.entry.size, result, &progress) catch |err|
-                return if (err == error.HDiffApplyFailed) error.SourcePreflightFailed else err;
+            hdiff.applyAt(scratch, io, current, diff, 0, change.entry.size, result, &progress) catch |err| {
+                if (err != error.HDiffApplyFailed) return err;
+                if (!request.check_fit) continue;
+                return error.SourcePreflightFailed;
+            };
         } else {
             try made.append(scratch, name);
             try unpack(scratch, io, package, content, change.entry.path, result);
@@ -556,7 +666,11 @@ fn patchedVersion(
         current = result;
     }
 
-    var file = try std.Io.Dir.cwd().openFile(io, current, .{ .allow_directory = false });
+    var file = std.Io.Dir.cwd().openFile(io, current, .{ .allow_directory = false }) catch |err| switch (err) {
+        // Only when every step was skipped and the game has no such file.
+        error.FileNotFound => return error.SourcePreflightFailed,
+        else => |e| return e,
+    };
     defer file.close(io);
     const version = try versions.versionFromFile(scratch, io, file) orelse return null;
     return version.full;
@@ -626,6 +740,7 @@ const zift_testing = root.testing;
 
 const resources_333 = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.3\"}";
 const resources_334 = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.4\"}";
+const resources_335 = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.5\"}";
 
 fn testRoot(a: std.mem.Allocator, sub_path: []const u8) ![]const u8 {
     return std.fs.path.join(a, &.{ ".zig-cache", "tmp", sub_path });
@@ -697,6 +812,21 @@ fn manifestRow(a: std.mem.Allocator, path: []const u8, data: []const u8) ![]u8 {
     var digest: [16]u8 = undefined;
     std.crypto.hash.Md5.hash(data, &digest, .{});
     return std.fmt.allocPrint(a, "{{\"remoteName\": \"{s}\", \"md5\": \"{x}\", \"fileSize\": {d}}}\n", .{ path, digest, data.len });
+}
+
+/// Writes a copy of the tar.zst package at `path` to `copy_path`, without its entry `name`.
+fn copyWithout(a: std.mem.Allocator, io: std.Io, root_path: []const u8, path: []const u8, name: []const u8, copy_path: []const u8) !void {
+    const size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size;
+    const stream = try tar_zstd.Stream.init(a, io, path, 0, size);
+    defer stream.deinit();
+    var builder = try tar_zstd.Builder.init(a, io, root_path, copy_path, 3);
+    defer builder.deinit();
+    while (try stream.next()) |file| {
+        const data = try stream.readCurrentAlloc(a, file, 1 << 20);
+        if (std.mem.eql(u8, file.name, name)) continue;
+        try builder.add(.{ .path = file.name, .size = data.len, .data = .{ .bytes = data } }, null);
+    }
+    try builder.finish();
 }
 
 fn expectMisfit(misfit: Misfit, path: []const u8, voice: bool, expected_size: u64, found_size: ?u64) !void {
@@ -1026,4 +1156,127 @@ test "updateFileKind tells a .ziff from an archive" {
     try std.testing.expectError(error.NotAnUpdateFile, root.updateFileKind(io, try std.fs.path.join(a, &.{ root_path, "notes.txt" })));
     try tmp.dir.writeFile(io, .{ .sub_path = "tiny.bin", .data = "PK" });
     try std.testing.expectError(error.NotAnUpdateFile, root.updateFileKind(io, try std.fs.path.join(a, &.{ root_path, "tiny.bin" })));
+}
+
+test "readPackages reads the version of a half-swapped game when not checking fit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try testRoot(a, &tmp.sub_path);
+    // The cut-short swap already put the new resources.assets in place; it's another size.
+    const new_resources = resources_334 ++ " (new)";
+    try writeGame(a, io, tmp.dir, &.{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta_Data/resources.assets", .data = new_resources });
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const package_path = try packagePath(a, root_path, "package", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, package_path, .{
+        .patches = &.{.{ .path = "ZenlessZoneZeroBeta_Data/resources.assets", .old = resources_333, .new = new_resources }},
+    });
+    const before = try snapshot(a, io, tmp.dir, "game");
+
+    var output: std.Io.Writer.Allocating = .init(a);
+    const summary = try root.readPackages(a, io, .{ .paths = &.{package_path}, .directory = game, .check_fit = false, .out = &output.writer });
+    try std.testing.expectEqualStrings("CNBetaWin3.3.4", summary.target_version);
+    try std.testing.expectEqual(VersionSource.resources_assets, summary.version_from);
+    try std.testing.expectEqualStrings(before, try snapshot(a, io, tmp.dir, "game"));
+
+    // Checking fit, the same game is refused: the patch doesn't fit its resources.assets.
+    try expectRefused(a, io, &.{package_path}, game, error.SourcePreflightFailed, 0);
+    try std.testing.expectEqualStrings(before, try snapshot(a, io, tmp.dir, "game"));
+}
+
+test "readPackages takes the version from a later package's resources.assets over an earlier version_info" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try testRoot(a, &tmp.sub_path);
+    try writeGame(a, io, tmp.dir, &.{});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const first = try packagePath(a, root_path, "first", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .files = &.{.{ .path = "new.txt", .data = "new" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const second = try packagePath(a, root_path, "second", .zip);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .format = .zip,
+        .patches = &.{.{ .path = "ZenlessZoneZeroBeta_Data/resources.assets", .old = resources_333, .new = resources_335 }},
+    });
+
+    var output: std.Io.Writer.Allocating = .init(a);
+    const summary = try root.readPackages(a, io, .{ .paths = &.{ first, second }, .directory = game, .out = &output.writer });
+    try std.testing.expectEqualStrings("CNBetaWin3.3.5", summary.target_version);
+    try std.testing.expectEqual(VersionSource.resources_assets, summary.version_from);
+}
+
+test "readPackages classes voice files by the game's audio list when the package has none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try testRoot(a, &tmp.sub_path);
+    try writeGame(a, io, tmp.dir, &.{
+        .{ .path = "game.dll", .data = "12345" },
+        .{ .path = "pkg_version", .data = try manifestRow(a, "game.dll", "12345") },
+        .{ .path = "Audio_Chinese_pkg_version", .data = try manifestRow(a, "Audio/Full/Cn/voice.pck", "old voice") },
+    });
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const package_path = try packagePath(a, root_path, "package", .tar_zstd);
+    // The package has a pkg_version, without the voice file, and no audio list.
+    try zift_testing.writeHdiffPackage(a, io, package_path, .{
+        .patches = &.{.{ .path = "Audio/Full/Cn/voice.pck", .old = "voice", .new = "voice, newer" }},
+        .pkg_version = try manifestRow(a, "game.dll", "12345678"),
+        .version_info = "CNBetaWin3.3.4",
+    });
+
+    var output: std.Io.Writer.Allocating = .init(a);
+    const summary = try root.readPackages(a, io, .{ .paths = &.{package_path}, .directory = game, .out = &output.writer });
+    const misfits = summary.packages[0].misfits;
+    try std.testing.expectEqual(@as(usize, 1), misfits.len);
+    try expectMisfit(misfits[0], "Audio/Full/Cn/voice.pck", true, 5, null);
+}
+
+test "readPackages classes voice files by the game's lists when the package has no manifests" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try testRoot(a, &tmp.sub_path);
+    try writeGame(a, io, tmp.dir, &.{
+        .{ .path = "game.dll", .data = "12345" },
+        .{ .path = "pkg_version", .data = try manifestRow(a, "game.dll", "12345") },
+        .{ .path = "Audio_Chinese_pkg_version", .data = try manifestRow(a, "Audio/Full/Cn/voice.pck", "old voice") },
+    });
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const with_lists = try packagePath(a, root_path, "with-lists", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, with_lists, .{
+        .patches = &.{
+            .{ .path = "game.dll", .old = "1234", .new = "12345678" },
+            .{ .path = "Audio/Full/Cn/voice.pck", .old = "voice", .new = "voice, newer" },
+        },
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const package_path = try packagePath(a, root_path, "package", .tar_zstd);
+    try copyWithout(a, io, root_path, with_lists, "pkg_version", package_path);
+
+    var output: std.Io.Writer.Allocating = .init(a);
+    const summary = try root.readPackages(a, io, .{ .paths = &.{package_path}, .directory = game, .out = &output.writer });
+    const misfits = summary.packages[0].misfits;
+    try std.testing.expectEqual(@as(usize, 2), misfits.len);
+    try expectMisfit(misfits[0], "game.dll", false, 4, 5);
+    try expectMisfit(misfits[1], "Audio/Full/Cn/voice.pck", true, 5, null);
+
+    // A game file list that can't be read is an error, not "no voice files".
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/pkg_version", .data = "not a file list\n" });
+    try std.testing.expectError(error.InvalidExpectedState, root.readPackages(a, io, .{ .paths = &.{package_path}, .directory = game, .out = &output.writer }));
 }

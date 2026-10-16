@@ -693,6 +693,8 @@ pub const TarScan = struct {
     controls: StandardControls,
     package: ?PackageState,
     identity: StandardIdentity,
+    /// The manifests and version files read on the way, even when `package` is null.
+    metadata: []const manifest_mod.MetadataFile,
 };
 
 pub fn scanStandardTar(
@@ -840,6 +842,7 @@ pub fn scanStandardTar(
         .controls = controls,
         .package = package,
         .identity = identity,
+        .metadata = metadata.items,
     };
 }
 
