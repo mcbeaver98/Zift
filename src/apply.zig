@@ -55,9 +55,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request) !void {
                 container_path,
                 delta_path,
                 request.directory_path,
-                request.assume_yes,
-                options.verify,
-                options.force,
+                .{
+                    .assume_yes = request.assume_yes,
+                    .verify_md5 = options.verify,
+                    .force = options.force,
+                    .prompter = request.prompter,
+                },
                 out,
                 &integrity,
             ) catch |err| {

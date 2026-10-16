@@ -7,7 +7,6 @@ const activity = @import("../activity.zig");
 const integrity_run = @import("integrity_run.zig");
 const clean = @import("../clean.zig");
 const delta = @import("../delta.zig");
-const cli = @import("../cli.zig");
 const ui = @import("../ui.zig");
 const reasons = @import("../reasons.zig");
 const integrations = @import("../integrations.zig");
@@ -16,19 +15,30 @@ const hdiff = @import("../hdiff.zig");
 const fs = @import("../core/fs.zig");
 const ids = @import("../core/ids.zig");
 const path_util = @import("../path.zig");
+const prompter_mod = @import("../prompter.zig");
+const Prompter = prompter_mod.Prompter;
 const storage = @import("../storage.zig");
 const verify = @import("../verify.zig");
 const tar_zstd = @import("../archive/tar.zig");
 const zip = @import("../archive/zip.zig");
+
+/// What an archive apply needs besides the paths: the user's choices, and who answers its questions.
+pub const Options = struct {
+    assume_yes: bool,
+    verify_md5: bool,
+    force: bool,
+    /// Asks "Apply anyway?" and "Continue?".
+    prompter: Prompter,
+    /// Free space on the game's drive; tests swap it.
+    free_space: *const fn (std.Io, []const u8) anyerror!?u64 = storage.available,
+};
 
 pub fn apply(
     allocator: std.mem.Allocator,
     io: std.Io,
     delta_path: []const u8,
     directory_path: []const u8,
-    assume_yes: bool,
-    verify_md5: bool,
-    force: bool,
+    options: Options,
     out: *std.Io.Writer,
 ) !void {
     var counters: integrity_run.Counters = .{};
@@ -37,9 +47,7 @@ pub fn apply(
         io,
         delta_path,
         directory_path,
-        assume_yes,
-        verify_md5,
-        force,
+        options,
         out,
         &counters,
     );
@@ -50,9 +58,7 @@ pub fn applyTracked(
     io: std.Io,
     delta_path: []const u8,
     directory_path: []const u8,
-    assume_yes: bool,
-    verify_md5: bool,
-    force: bool,
+    options: Options,
     out: *std.Io.Writer,
     counters: *integrity_run.Counters,
 ) !void {
@@ -67,9 +73,7 @@ pub fn applyTracked(
         container_path,
         delta_path,
         directory_path,
-        assume_yes,
-        verify_md5,
-        force,
+        options,
         out,
         counters,
     );
@@ -83,9 +87,7 @@ pub fn applyTrackedFromDir(
     container_path: []const u8,
     delta_path: []const u8,
     directory_path: []const u8,
-    assume_yes: bool,
-    verify_md5: bool,
-    force: bool,
+    options: Options,
     out: *std.Io.Writer,
     counters: *integrity_run.Counters,
 ) !void {
@@ -96,13 +98,13 @@ pub fn applyTrackedFromDir(
     const got = file.readPositionalAll(io, &magic, 0) catch |err| return reportInspectionError(out, delta_path, err);
     if (got != magic.len) return reportInspectionError(out, delta_path, error.UnexpectedEof);
     if (isZstdFrameStart(std.mem.readInt(u32, &magic, .little))) {
-        return applyStandardTar(allocator, io, file, archive_size, delta_path, directory_path, assume_yes, verify_md5, force, out, counters);
+        return applyStandardTar(allocator, io, file, archive_size, delta_path, directory_path, options, out, counters);
     }
 
     var buf: [64 * 1024]u8 = undefined;
     var reader = file.reader(io, &buf);
     const archive = zip.readCentral(allocator, &reader) catch |err| return reportInspectionError(out, delta_path, err);
-    return applyStandardZip(allocator, io, archive_size, delta_path, directory_path, assume_yes, verify_md5, force, out, archive, &reader, counters);
+    return applyStandardZip(allocator, io, archive_size, delta_path, directory_path, options, out, archive, &reader, counters);
 }
 
 fn isZstdFrameStart(magic: u32) bool {
@@ -967,19 +969,17 @@ fn tarSpaceRequired(
 }
 
 fn standardPreflight(
-    allocator: std.mem.Allocator,
     io: std.Io,
     delta_size: u64,
     delta_path: []const u8,
     directory_path: []const u8,
-    assume_yes: bool,
+    options: Options,
     method: StandardMethod,
     target_count: usize,
     removal_count: usize,
     identity: StandardIdentity,
     source_identity: ?integrations.Identity,
     space_required: u64,
-    force: bool,
     out: *std.Io.Writer,
 ) !void {
     try ui.writeHeading(out, "Apply delta:");
@@ -998,14 +998,14 @@ fn standardPreflight(
     try ui.writeField(out, "Size:", try ui.bytes(&size_buf, delta_size));
     try ui.writeCount(out, "Files to write:", target_count);
     try ui.writeCount(out, "Files to remove:", removal_count);
-    if (try storage.available(io, directory_path)) |available| {
+    if (try options.free_space(io, directory_path)) |available| {
         var required_buf: [64]u8 = undefined;
         var available_buf: [64]u8 = undefined;
         try ui.writeField(out, "Space required:", try ui.bytes(&required_buf, space_required));
         try ui.writeField(out, "Space available:", try ui.bytes(&available_buf, available));
         if (space_required > available) {
             try out.writeByte('\n');
-            if (force) {
+            if (options.force) {
                 try ui.writeWarningLine(out, "Low disk space; continuing with -f.");
             } else {
                 try ui.writeErrorPrefix(out);
@@ -1014,7 +1014,7 @@ fn standardPreflight(
             }
         }
     }
-    if (!try cli.confirm(allocator, io, out, assume_yes)) return error.Aborted;
+    if (!try prompter_mod.confirm(options.prompter, out, options.assume_yes)) return error.Aborted;
 }
 
 fn applyStandardZip(
@@ -1023,9 +1023,7 @@ fn applyStandardZip(
     archive_size: u64,
     delta_path: []const u8,
     directory_path: []const u8,
-    assume_yes: bool,
-    verify_md5: bool,
-    force: bool,
+    options: Options,
     out: *std.Io.Writer,
     archive: zip.Archive,
     reader: *std.Io.File.Reader,
@@ -1033,13 +1031,13 @@ fn applyStandardZip(
 ) !void {
     var controls = readStandardZipControls(allocator, reader, archive) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     const installed = integrations.detectIdentity(allocator, io, directory_path) catch |err| return reportApplyError(out, delta_path, directory_path, err);
-    if (!force and !try integrations.checkSourceCompatibility(controls.source_identity, installed, out)) {
-        if (!try cli.promptYesNo(allocator, io, out, "Apply anyway?", false)) return error.Aborted;
+    if (!options.force and !try integrations.checkSourceCompatibility(controls.source_identity, installed, out)) {
+        if (!try options.prompter.yesNo("Apply anyway?", false)) return error.Aborted;
     }
     const software = if (controls.source_identity orelse installed) |value| value.software else null;
     const identity = standardIdentityZip(allocator, reader, archive, installed, software) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     const package = packageStateZip(allocator, reader, archive, software) catch |err| return reportApplyError(out, delta_path, directory_path, err);
-    const verify_hashes = try standardHashVerification(package, verify_md5, out);
+    const verify_hashes = try standardHashVerification(package, options.verify_md5, out);
     const target_paths = standardTargetPaths(allocator, archive.entries, controls) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     const expected_entries: []const manifest_mod.File = if (package) |value| value.state.expected.entries else &.{};
     const path_layout = standardDestinationLayout(allocator, target_paths, controls.removals, expected_entries, builtin.target.os.tag == .windows) catch |err| return reportApplyError(out, delta_path, directory_path, err);
@@ -1058,7 +1056,7 @@ fn applyStandardZip(
     };
     try checking.finish();
     try reportSourceProblems(out, space.sources);
-    try standardPreflight(allocator, io, archive_size, delta_path, directory_path, assume_yes, controls.method, target_paths.len, controls.removals.len, identity, controls.source_identity, space.required, force, out);
+    try standardPreflight(io, archive_size, delta_path, directory_path, options, controls.method, target_paths.len, controls.removals.len, identity, controls.source_identity, space.required, out);
     try out.flush();
 
     var workspace = transaction.Workspace.create(allocator, io, preflight_directory, path_layout.representability_paths) catch |err| return reportApplyError(out, delta_path, directory_path, err);
@@ -1717,9 +1715,7 @@ fn applyStandardTar(
     archive_size: u64,
     delta_path: []const u8,
     directory_path: []const u8,
-    assume_yes: bool,
-    verify_md5: bool,
-    force: bool,
+    options: Options,
     out: *std.Io.Writer,
     counters: *integrity_run.Counters,
 ) !void {
@@ -1733,10 +1729,10 @@ fn applyStandardTar(
     };
     try checking.finish();
 
-    if (!force and !try integrations.checkSourceCompatibility(scan.controls.source_identity, scan.identity.installed, out)) {
-        if (!try cli.promptYesNo(allocator, io, out, "Apply anyway?", false)) return error.Aborted;
+    if (!options.force and !try integrations.checkSourceCompatibility(scan.controls.source_identity, scan.identity.installed, out)) {
+        if (!try options.prompter.yesNo("Apply anyway?", false)) return error.Aborted;
     }
-    const verify_hashes = try standardHashVerification(scan.package, verify_md5, out);
+    const verify_hashes = try standardHashVerification(scan.package, options.verify_md5, out);
     const target_paths = standardTargetPaths(allocator, scan.entries, scan.controls) catch |err| return reportApplyError(out, delta_path, directory_path, err);
     const expected_entries: []const manifest_mod.File = if (scan.package) |value| value.state.expected.entries else &.{};
     const path_layout = standardDestinationLayout(allocator, target_paths, scan.controls.removals, expected_entries, builtin.target.os.tag == .windows) catch |err| return reportApplyError(out, delta_path, directory_path, err);
@@ -1753,7 +1749,7 @@ fn applyStandardTar(
     };
     try checking.finish();
     try reportSourceProblems(out, space.sources);
-    try standardPreflight(allocator, io, archive_size, delta_path, directory_path, assume_yes, scan.controls.method, target_paths.len, scan.controls.removals.len, scan.identity, scan.controls.source_identity, space.required, force, out);
+    try standardPreflight(io, archive_size, delta_path, directory_path, options, scan.controls.method, target_paths.len, scan.controls.removals.len, scan.identity, scan.controls.source_identity, space.required, out);
     try out.flush();
 
     var workspace = transaction.Workspace.create(allocator, io, preflight_directory, path_layout.representability_paths) catch |err| return reportApplyError(out, delta_path, directory_path, err);
@@ -2505,19 +2501,17 @@ test "standard preflight reports retained archive size without reopening its pat
     var output: std.Io.Writer.Allocating = .init(allocator);
 
     try standardPreflight(
-        allocator,
         io,
         retained_size,
         missing_delta_path,
         root,
-        true,
+        noQuestions(true, false, false),
         .file_delta,
         0,
         0,
         .{},
         null,
         0,
-        false,
         &output.writer,
     );
 
@@ -2697,9 +2691,7 @@ test "standard archive apply retains ZIP and tar content across confirmation pat
             active_name,
             active_path,
             root,
-            true,
-            false,
-            false,
+            noQuestions(true, false, false),
             &output.writer,
             &counters,
         );
@@ -3409,13 +3401,13 @@ test "HDiff archives skip a missing source while publishing independent files an
             try builder.finish();
         }
         var output: std.Io.Writer.Allocating = .init(a);
-        try std.testing.expectError(error.CompletedWithErrors, apply(a, io, package_path, root, true, false, false, &output.writer));
+        try std.testing.expectError(error.CompletedWithErrors, apply(a, io, package_path, root, noQuestions(true, false, false), &output.writer));
         try std.testing.expectEqualStrings("new data", try tmp.dir.readFileAlloc(io, "independent", a, .limited(16)));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "old", .{}));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "a", .{}));
         try std.testing.expect(std.mem.indexOf(u8, output.written(), "Staging: a.hdiff") != null);
         try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "abcd" });
-        try apply(a, io, package_path, root, true, false, false, &output.writer);
+        try apply(a, io, package_path, root, noQuestions(true, false, false), &output.writer);
         try std.testing.expectEqualStrings("abXd", try tmp.dir.readFileAlloc(io, "a", a, .limited(16)));
     }
 }
@@ -3453,20 +3445,20 @@ test "archive hash verification warns before staging only when hashes are unavai
                 try builder.finish();
             }
             var output: std.Io.Writer.Allocating = .init(a);
-            try apply(a, io, package_path, root, true, true, false, &output.writer);
+            try apply(a, io, package_path, root, noQuestions(true, true, false), &output.writer);
             try std.testing.expectEqualStrings("new", try tmp.dir.readFileAlloc(io, "new", a, .limited(16)));
             const warning_at = std.mem.indexOf(u8, output.written(), warning);
             if (with_hashes) {
                 try std.testing.expect(warning_at == null);
                 try tmp.dir.writeFile(io, .{ .sub_path = "keep", .data = "oops" });
-                try std.testing.expectError(error.CompletedWithErrors, apply(a, io, package_path, root, true, true, false, &output.writer));
+                try std.testing.expectError(error.CompletedWithErrors, apply(a, io, package_path, root, noQuestions(true, true, false), &output.writer));
                 try std.testing.expect(std.mem.indexOf(u8, output.written(), "Verifying: keep") != null);
             } else {
                 try std.testing.expect(warning_at != null);
                 try std.testing.expect(warning_at.? < std.mem.indexOf(u8, output.written(), "Checking sources").?);
                 try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), warning));
                 output.clearRetainingCapacity();
-                try apply(a, io, package_path, root, true, false, false, &output.writer);
+                try apply(a, io, package_path, root, noQuestions(true, false, false), &output.writer);
                 try std.testing.expect(std.mem.indexOf(u8, output.written(), warning) == null);
             }
         }
@@ -3503,7 +3495,7 @@ test "HDiff tar.zst apply preserves a literal zift-work target" {
     defer archive_file.close(io);
     const archive_size = (try archive_file.stat(io)).size;
     var integrity_counters: integrity_run.Counters = .{};
-    try applyStandardTar(allocator, io, archive_file, archive_size, archive_path, root, true, false, false, &output.writer, &integrity_counters);
+    try applyStandardTar(allocator, io, archive_file, archive_size, archive_path, root, noQuestions(true, false, false), &output.writer, &integrity_counters);
 
     const got = try tmp.dir.readFileAlloc(io, "a", allocator, .limited(5));
     const user = try tmp.dir.readFileAlloc(io, ".zift-work/user.bin", allocator, .limited(15));
@@ -3550,7 +3542,7 @@ test "archive compatibility metadata selects the patch integration and is never 
                     try builder.finish();
                 }
                 var output: std.Io.Writer.Allocating = .init(a);
-                const result = apply(a, io, package_path, root, true, true, true, &output.writer);
+                const result = apply(a, io, package_path, root, noQuestions(true, true, true), &output.writer);
                 if (bad_keep) try std.testing.expectError(error.CompletedWithErrors, result) else try result;
                 try std.testing.expectEqualStrings("new", try tmp.dir.readFileAlloc(io, "new", a, .limited(16)));
                 try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, delta.source_identity_path, .{}));
@@ -3559,4 +3551,127 @@ test "archive compatibility metadata selects the patch integration and is never 
             }
         }
     }
+}
+
+var no_answers: prompter_mod.Scripted = .{ .answers = &.{} };
+
+/// Options for tests that must not be asked anything: any question fails the test.
+fn noQuestions(assume_yes: bool, verify_md5: bool, force: bool) Options {
+    return .{ .assume_yes = assume_yes, .verify_md5 = verify_md5, .force = force, .prompter = no_answers.prompter() };
+}
+
+/// A game folder Zift recognises as ZZZ at CNBetaWin3.3.3, and a package that expects `source_version`.
+fn writeQuestionFixture(a: std.mem.Allocator, io: std.Io, tmp: std.Io.Dir, root: []const u8, package_path: []const u8, source_version: []const u8) !void {
+    try tmp.createDirPath(io, "game/ZenlessZoneZeroBeta_Data");
+    try tmp.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta.exe", .data = "exe" });
+    try tmp.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta_Data/resources.assets", .data = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.3\"}" });
+    const source = try a.print("{{\"software\":\"zzz\",\"version\":\"{s}\"}}", .{source_version});
+    var builder = try tar_zstd.Builder.init(a, io, root, package_path, 3);
+    defer builder.deinit();
+    try builder.add(.{ .path = delta.source_identity_path, .size = source.len, .data = .{ .bytes = source } }, null);
+    try builder.add(.{ .path = "new", .size = 3, .data = .{ .bytes = "new" } }, null);
+    try builder.finish();
+}
+
+test "package questions go through the prompter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const game = try std.fs.path.join(a, &.{ root, "game" });
+    const package_path = try std.fs.path.join(a, &.{ root, "update.tar.zst" });
+    try writeQuestionFixture(a, io, tmp.dir, root, package_path, "CNBetaWin3.3.2");
+    var output: std.Io.Writer.Allocating = .init(a);
+
+    // "Apply anyway?" answered no: nothing is written.
+    var refuse: prompter_mod.Scripted = .{ .answers = &.{.{ .yes_no = false }} };
+    try std.testing.expectError(error.Aborted, apply(a, io, package_path, game, .{
+        .assume_yes = false,
+        .verify_md5 = false,
+        .force = false,
+        .prompter = refuse.prompter(),
+    }, &output.writer));
+    try std.testing.expect(refuse.finished());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/new", .{}));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "The source version does not match this delta.") != null);
+
+    // "Apply anyway?" yes, then "Continue?" no: still nothing is written.
+    var stop_at_continue: prompter_mod.Scripted = .{ .answers = &.{ .{ .yes_no = true }, .{ .yes_no = false } } };
+    try std.testing.expectError(error.Aborted, apply(a, io, package_path, game, .{
+        .assume_yes = false,
+        .verify_md5 = false,
+        .force = false,
+        .prompter = stop_at_continue.prompter(),
+    }, &output.writer));
+    try std.testing.expect(stop_at_continue.finished());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/new", .{}));
+
+    // Both yes: applied.
+    var accept: prompter_mod.Scripted = .{ .answers = &.{ .{ .yes_no = true }, .{ .yes_no = true } } };
+    try apply(a, io, package_path, game, .{
+        .assume_yes = false,
+        .verify_md5 = false,
+        .force = false,
+        .prompter = accept.prompter(),
+    }, &output.writer);
+    try std.testing.expect(accept.finished());
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFileAlloc(io, "game/new", a, .limited(16)));
+}
+
+test "assume_yes skips Continue? but a mismatched package still asks Apply anyway?" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const game = try std.fs.path.join(a, &.{ root, "game" });
+    const package_path = try std.fs.path.join(a, &.{ root, "update.tar.zst" });
+    try writeQuestionFixture(a, io, tmp.dir, root, package_path, "CNBetaWin3.3.2");
+    var output: std.Io.Writer.Allocating = .init(a);
+
+    var script: prompter_mod.Scripted = .{ .answers = &.{.{ .yes_no = true }} };
+    try apply(a, io, package_path, game, .{
+        .assume_yes = true,
+        .verify_md5 = false,
+        .force = false,
+        .prompter = script.prompter(),
+    }, &output.writer);
+    try std.testing.expect(script.finished());
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFileAlloc(io, "game/new", a, .limited(16)));
+}
+
+fn tinyFreeSpace(_: std.Io, _: []const u8) anyerror!?u64 {
+    return 1;
+}
+
+test "the space check reads free space through the options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const game = try std.fs.path.join(a, &.{ root, "game" });
+    const package_path = try std.fs.path.join(a, &.{ root, "update.tar.zst" });
+    try writeQuestionFixture(a, io, tmp.dir, root, package_path, "CNBetaWin3.3.3");
+    var output: std.Io.Writer.Allocating = .init(a);
+
+    // Not enough room, no -f: refused without asking anything.
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    try std.testing.expectError(error.Reported, apply(a, io, package_path, game, .{
+        .assume_yes = true,
+        .verify_md5 = false,
+        .force = false,
+        .prompter = none.prompter(),
+        .free_space = tinyFreeSpace,
+    }, &output.writer));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Space available: 1 B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "not enough disk space") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/new", .{}));
 }
