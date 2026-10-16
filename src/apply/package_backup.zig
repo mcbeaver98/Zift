@@ -14,8 +14,9 @@ const zstd_level = 1;
 /// Writes `backup_path` (tar + zstd level 1, replacing any file of that name) holding each of
 /// `paths` that exists in `directory`, as it is now. Returns the bytes added. Paths given twice
 /// are saved once, and folders are left out. It's written under another name first, so a
-/// backup that fails part-way leaves an older one of that name as it was. `progress` counts
-/// each file's bytes.
+/// backup that fails part-way leaves an older one of that name as it was, and it's on the disk
+/// before it takes its name: a power cut during the swap after it can't leave it cut short.
+/// `progress` counts each file's bytes.
 pub fn write(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -45,6 +46,7 @@ pub fn write(
             added += file.size;
         }
         try builder.finish();
+        try builder.encoder.file.sync(io);
     }
     try cwd.rename(partial, cwd, backup_path, io);
     return added;

@@ -142,19 +142,22 @@ pub const PackageCheckMode = package_apply.CheckMode;
 pub const PackageRequest = package_apply.ApplyRequest;
 pub const PackageResult = package_apply.Result;
 
-/// Applies an hdiff update package to the game in `request.directory_path`. It's read whole
-/// first, and refused when a game file doesn't fit it (or a voice-pack file, unless
-/// `skip_voice_misfits`). Without `request.options`, HPack's menu and "Start the update?" are
-/// asked through `request.prompter` (no: `error.Aborted`). Every file is built and checked
-/// against the package's file lists before anything changes: a game file that fails stops it
-/// with nothing changed, and a voice-pack file that fails is left as it was
-/// (`result.skipped_voice`). `README.txt` and `.Gale/` aren't installed. HPack's options: Back
-/// up saves the files the update replaces or deletes into `<name>_backup.tar.zst` in the game
-/// folder before the swap (`result.backups`), and afterwards come Clean (StreamingAssets), the
-/// check (`result.check_problems`) and Delete package (`result.deleted_packages`), whose
-/// problems are warnings on `request.out`, not errors. Refusals are explained on `request.out`
-/// (`error.Reported`); errors reading the package are `readPackages`' own. Everything returned
-/// is allocated with `allocator`.
+/// Applies hdiff update packages, in the order given, to the game in `request.directory_path`.
+/// They're all read whole first, and refused when a game file doesn't fit one of them (or a
+/// voice-pack file, unless `skip_voice_misfits`). Without `request.options`, HPack's menu and
+/// "Start the update?" are asked once through `request.prompter` (no: `error.Aborted`). Each
+/// package is then applied in turn: every file is built and checked against its file lists
+/// before anything changes, so a game file that fails stops it with nothing of that package
+/// changed, and a voice-pack file that fails is left as it was (`result.skipped_voice`). When a
+/// package after the first fails, the ones before it stay applied (`request.applied` counts
+/// them) and `request.out` names those still to apply. `README.txt` and `.Gale/` aren't
+/// installed. HPack's options: Back up saves the files each package replaces or deletes into
+/// `<name>_backup.tar.zst` in the game folder before its swap (`result.backups`), and once
+/// every package is applied come Clean (StreamingAssets), the check (`result.check_problems`)
+/// and Delete package (`result.deleted_packages`, only when the game reports the new version),
+/// whose problems are warnings on `request.out`, not errors. Refusals are explained on
+/// `request.out` (`error.Reported`); errors reading the packages are `readPackages`' own.
+/// Everything returned is allocated with `allocator`.
 pub fn applyPackages(allocator: std.mem.Allocator, io: std.Io, request: PackageRequest) !PackageResult {
     return package_apply.apply(allocator, io, request);
 }

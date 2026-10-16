@@ -111,7 +111,7 @@ pub fn read(allocator: std.mem.Allocator, io: std.Io, request: ReadRequest) !Sum
     for (packages, contents, infos, 0..) |package, *content, *info, index| {
         setFailed(request, index);
         content.* = try readContents(scratch, io, package, request.directory, installed, request.out);
-        info.* = try describe(scratch, io, game, package, content.*, contents[0..index], &left, &lists, request.check_fit);
+        info.* = try describe(scratch, io, game, package, content.*, infos[0..index], &left, &lists, request.check_fit);
         space = @max(space, info.space_required);
     }
     const target = try targetVersion(scratch, io, game, request, packages, contents);
@@ -178,24 +178,41 @@ pub fn voiceManifests(
     return files.toOwnedSlice(allocator);
 }
 
-/// The voice-pack files of a package whose own lists are `manifests` (`Info.manifests`),
-/// applied to the game in `directory` as it is now: the game's lists stand in for a family
-/// the package lacks, and are read only then. The keys are allocated with `allocator`.
-pub fn packageVoicePaths(
+/// The game's own file lists that `packageVoicePaths` needs for `packages` (`Summary.packages`),
+/// read from the game in `directory` before any of them is applied: none when every package
+/// carries both families of lists, since the game's are used only for a family a package lacks.
+pub fn listsBeforePackages(
     allocator: std.mem.Allocator,
     io: std.Io,
     directory: []const u8,
     software: ?integrations.Software,
-    manifests: []const manifest_mod.MetadataFile,
+    packages: []const Info,
+) ![]const manifest_mod.MetadataFile {
+    for (packages) |info| {
+        if (!hasMainList(info.manifests) or !hasAudioList(info.manifests))
+            return gameManifests(allocator, io, directory, software);
+    }
+    return &.{};
+}
+
+/// The voice-pack files of `packages[index]`, classed as `read` classes its misfits: by its own
+/// lists, one family at a time, else by `game_lists` (`listsBeforePackages`) as the packages
+/// before it leave them. The keys are allocated with `allocator`.
+pub fn packageVoicePaths(
+    allocator: std.mem.Allocator,
+    game_lists: []const manifest_mod.MetadataFile,
+    packages: []const Info,
+    index: usize,
 ) !std.StringHashMapUnmanaged(void) {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const before: []const manifest_mod.MetadataFile = if (hasMainList(manifests) and hasAudioList(manifests))
+    const own = packages[index].manifests;
+    const before: []const manifest_mod.MetadataFile = if (hasMainList(own) and hasAudioList(own))
         &.{}
     else
-        try gameManifests(scratch, io, directory, software);
-    return voicePaths(allocator, try voiceManifests(scratch, manifests, before));
+        try manifestsBefore(scratch, game_lists, packages[0..index]);
+    return voicePaths(allocator, try voiceManifests(scratch, own, before));
 }
 
 /// The game's own file lists (for Zenless Zone Zero, `pkg_version` and its
@@ -438,7 +455,7 @@ fn describe(
     game: std.Io.Dir,
     package: Package,
     contents: Contents,
-    earlier: []const Contents,
+    earlier: []const Info,
     left: *Left,
     lists: *GameLists,
     check_fit: bool,
@@ -545,11 +562,11 @@ const GameLists = struct {
 fn manifestsBefore(
     scratch: std.mem.Allocator,
     game_files: []const manifest_mod.MetadataFile,
-    earlier: []const Contents,
+    earlier: []const Info,
 ) ![]const manifest_mod.MetadataFile {
     var files: std.ArrayList(manifest_mod.MetadataFile) = .empty;
     try files.appendSlice(scratch, game_files);
-    for (earlier) |contents| for (contents.manifests) |file| {
+    for (earlier) |info| for (info.manifests) |file| {
         for (files.items) |*have| {
             if (std.mem.eql(u8, have.path, file.path)) {
                 have.* = file;

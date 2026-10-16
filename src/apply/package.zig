@@ -1,13 +1,14 @@
-//! Applies hdiff update packages for `zift.applyPackages`: reads them with `package_read`,
-//! refuses ones that don't fit the game, asks HPack's questions, applies them through
-//! `archive.zig`'s package mode, then runs HPack's steps afterwards (Clean, the check, Delete
-//! package).
+//! Applies hdiff update packages for `zift.applyPackages`: reads them all with `package_read`,
+//! refuses them when one doesn't fit the game, asks HPack's questions once, applies each in turn
+//! through `archive.zig`'s package mode, then runs HPack's steps afterwards once (Clean, the
+//! check, Delete package).
 
 const std = @import("std");
 
 const archive = @import("archive.zig");
 const package_read = @import("package_read.zig");
 const clean_mod = @import("../clean.zig");
+const manifest_mod = @import("../core/manifest.zig");
 const integrations = @import("../integrations.zig");
 const prompter_mod = @import("../prompter.zig");
 const Prompter = prompter_mod.Prompter;
@@ -44,11 +45,12 @@ pub const ApplyRequest = struct {
 /// What happened besides the files the update wrote. `stopped_after_swap` and
 /// `finished_cut_short` keep their defaults until the steps they describe are added.
 pub const Result = struct {
-    /// Voice-pack files left as they were: those that didn't fit, and those that failed.
+    /// Voice-pack files left as they were: those that didn't fit, and those that failed. Each
+    /// is named once, however many packages left it.
     skipped_voice: []const []const u8 = &.{},
     /// Problems the check after the update found (warnings, not failures).
     check_problems: usize = 0,
-    /// The backup files written ("Back up").
+    /// The backup files written ("Back up"), one per package, in the order they were applied.
     backups: []const []const u8 = &.{},
     /// How many packages were deleted afterwards ("Delete package").
     deleted_packages: usize = 0,
@@ -58,18 +60,22 @@ pub const Result = struct {
     finished_cut_short: bool = false,
 };
 
-/// Applies the hdiff package in `request.package_paths` to the game in
-/// `request.directory_path`. It's read whole first; a game file it doesn't fit refuses it, and
-/// so does a voice-pack file unless `skip_voice_misfits`. Then (without `options`) HPack's menu
-/// and "Start the update?" (no: `error.Aborted`). Every file is built in a work folder and
-/// checked against the package's file lists before anything in the game changes; a game file
-/// that fails stops it there, and a voice-pack file that fails is left as it was. With Back up,
-/// the files the swap replaces or deletes are saved right before it, as
-/// `<name without .zip/.tar.zst>_backup.tar.zst` in the game folder. Once the update is
-/// applied: Clean, the check, then Delete package. The update is complete by then, so their
-/// problems are explained on `out` as warnings, not returned. Refusals are explained on `out`
-/// (`error.Reported`); errors reading the package are `readPackages`' own. Everything returned
-/// is allocated with `allocator`.
+/// Applies the hdiff packages in `request.package_paths`, in that order, to the game in
+/// `request.directory_path`. They're all read whole first, each against the game as the ones
+/// before it leave it; a game file one of them doesn't fit refuses them all, and so does a
+/// voice-pack file unless `skip_voice_misfits`. Then (without `options`) HPack's menu and
+/// "Start the update?", once for all of them (no: `error.Aborted`). Each package is applied in
+/// turn with its own work folder and swap: every file is built and checked against its file
+/// lists before anything in the game changes; a game file that fails stops it there, and a
+/// voice-pack file that fails is left as it was. With Back up, the files each swap replaces or
+/// deletes are saved right before it, as `<name without .zip/.tar.zst>_backup.tar.zst` in the
+/// game folder. When a package after the first fails or is refused, the ones before it stay
+/// applied, `out` names those still to apply, and the error is returned; `request.applied`
+/// counts the packages applied. Once every package is applied: Clean, the check, then Delete
+/// package (only when the game reports the version they lead to). The update is complete by
+/// then, so their problems are explained on `out` as warnings, not returned. Refusals are
+/// explained on `out` (`error.Reported`); errors reading the packages are `readPackages`' own.
+/// Everything returned is allocated with `allocator`.
 pub fn apply(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest) !Result {
     return applyWith(allocator, io, request, .{});
 }
@@ -87,12 +93,6 @@ fn deleteFile(io: std.Io, path: []const u8) anyerror!void {
 
 fn applyWith(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest, hooks: Hooks) !Result {
     if (request.applied) |applied| applied.* = 0;
-    if (request.package_paths.len > 1) {
-        // Several packages in one request are still to come.
-        try request.out.writeAll("Applying several update packages at once isn't supported yet: apply them one at a time.\n");
-        try request.out.flush();
-        return error.Reported;
-    }
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -102,62 +102,149 @@ fn applyWith(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest, ho
         .directory = request.directory_path,
         .out = request.out,
     });
-    const info = summary.packages[0];
-    try refuseMisfits(info.misfits, request.skip_voice_misfits, request.out);
+    try refuseMisfits(summary.packages, request.skip_voice_misfits, request.out);
     const installed = try integrations.detectIdentity(scratch, io, request.directory_path);
-    const options = request.options orelse try askOptions(scratch, request, summary, installed);
     const software = if (installed) |value| value.software else null;
+    // As `read` saw them: before the first package changes them.
+    const game_lists = try package_read.listsBeforePackages(scratch, io, request.directory_path, software, summary.packages);
+    const options = request.options orelse try askOptions(scratch, request, summary, installed);
 
-    // Only voice-pack misfits get this far, and only when they may be left.
-    var leave: std.StringHashMapUnmanaged(void) = .empty;
-    for (info.misfits) |misfit| {
-        if (misfit.voice) try leave.put(scratch, misfit.path, {});
+    var run: Run = .{
+        .allocator = allocator,
+        .scratch = scratch,
+        .io = io,
+        .request = request,
+        .hooks = hooks,
+        .options = options,
+        .packages = summary.packages,
+        .game_lists = game_lists,
+    };
+    for (0..summary.packages.len) |index| {
+        run.applyPackage(index) catch |err| {
+            // The packages before it stay applied.
+            if (index != 0) writeStopped(request.out, request.package_paths, index) catch {};
+            return err;
+        };
+        if (request.applied) |applied| applied.* = index + 1;
     }
-    var voice_paths = try package_read.packageVoicePaths(scratch, io, request.directory_path, software, info.manifests);
-    var skipped_voice: std.ArrayList([]const u8) = .empty;
-    var backups: std.ArrayList([]const u8) = .empty;
-    const backup_path = if (options.backup) try backupPath(scratch, request.directory_path, info.path) else null;
-    try archive.apply(scratch, io, info.path, request.directory_path, .{
-        .assume_yes = true,
-        .verify_md5 = true,
-        .force = false,
-        .prompter = request.prompter,
-        .free_space = hooks.free_space,
-        .package = .{
-            .voice_paths = &voice_paths,
-            .leave = &leave,
-            .skipped_voice = &skipped_voice,
-            .backup_path = backup_path,
-        },
-    }, request.out);
-    if (request.applied) |applied| applied.* = 1;
-    if (backup_path) |path| try backups.append(scratch, path);
 
     // Every package has been applied.
     var result: Result = .{};
-    try afterwards(scratch, io, request, options, software, hooks, &result);
-    result.skipped_voice = try copyPaths(allocator, skipped_voice.items);
+    try afterwards(scratch, io, request, options, software, summary.target_version, hooks, &result);
+    result.skipped_voice = try copyPaths(allocator, run.skipped_voice.list.items);
     errdefer freePaths(allocator, result.skipped_voice);
-    result.backups = try copyPaths(allocator, backups.items);
+    result.backups = try copyPaths(allocator, run.backups.items);
     return result;
+}
+
+/// One request's packages, applied in order.
+const Run = struct {
+    /// Backs each package's own arena (`applyPackage`).
+    allocator: std.mem.Allocator,
+    /// For what's kept from every package, until the request ends.
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    request: ApplyRequest,
+    hooks: Hooks,
+    options: Options,
+    /// `package_read.read`'s, in the order they apply.
+    packages: []const package_read.Info,
+    /// The game's file lists before the first package (`package_read.listsBeforePackages`).
+    game_lists: []const manifest_mod.MetadataFile,
+    skipped_voice: PathSet = .{},
+    backups: std.ArrayList([]const u8) = .empty,
+
+    /// Applies `packages[index]` to the game as the packages before it left it, with its own
+    /// work folder, swap and (with Back up) backup.
+    fn applyPackage(run: *Run, index: usize) !void {
+        const info = run.packages[index];
+        // archive.zig never frees what it allocates: each package's work has an arena of its own.
+        var arena = std.heap.ArenaAllocator.init(run.allocator);
+        defer arena.deinit();
+        const work = arena.allocator();
+
+        // Only voice-pack misfits get this far, and only when they may be left.
+        var leave: std.StringHashMapUnmanaged(void) = .empty;
+        for (info.misfits) |misfit| {
+            if (misfit.voice) try leave.put(work, misfit.path, {});
+        }
+        var voice_paths = try package_read.packageVoicePaths(work, run.game_lists, run.packages, index);
+        var skipped_voice: std.ArrayList([]const u8) = .empty;
+        const backup_path = if (run.options.backup) try backupPath(run.scratch, run.request.directory_path, info.path) else null;
+        try archive.apply(work, run.io, info.path, run.request.directory_path, .{
+            .assume_yes = true,
+            .verify_md5 = true,
+            .force = false,
+            .prompter = run.request.prompter,
+            .free_space = run.hooks.free_space,
+            .package = .{
+                .voice_paths = &voice_paths,
+                .leave = &leave,
+                .skipped_voice = &skipped_voice,
+                .backup_path = backup_path,
+            },
+        }, run.request.out);
+        for (skipped_voice.items) |path| try run.skipped_voice.add(run.scratch, path);
+        if (backup_path) |path| try run.backups.append(run.scratch, path);
+    }
+};
+
+/// Paths in the order they were first added, each once.
+const PathSet = struct {
+    list: std.ArrayList([]const u8) = .empty,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Adds a copy of `path` (allocated with `allocator`) unless it's there already.
+    fn add(self: *PathSet, allocator: std.mem.Allocator, path: []const u8) !void {
+        if (self.seen.contains(path)) return;
+        const copy = try allocator.dupe(u8, path);
+        try self.seen.put(allocator, copy, {});
+        try self.list.append(allocator, copy);
+    }
+};
+
+/// A package after the first failed or was refused; the ones before it stay applied.
+fn writeStopped(out: *std.Io.Writer, package_paths: []const []const u8, index: usize) !void {
+    try out.writeAll("The update stopped after ");
+    try writeNames(out, package_paths[0..index], .package);
+    try out.writeAll(". Still to apply: ");
+    try writeNames(out, package_paths[index..], .package);
+    try out.writeAll(".\n");
+    try out.flush();
+}
+
+const backup_suffix = "_backup.tar.zst";
+
+/// The packages' file names, or their backups' (`backupPath`), separated by ", ".
+fn writeNames(out: *std.Io.Writer, package_paths: []const []const u8, which: enum { package, backup }) !void {
+    for (package_paths, 0..) |path, index| {
+        if (index != 0) try out.writeAll(", ");
+        const name = std.fs.path.basename(path);
+        switch (which) {
+            .package => try out.writeAll(name),
+            .backup => try out.print("{s}" ++ backup_suffix, .{packageStem(name)}),
+        }
+    }
 }
 
 /// "Back up"'s file for the package at `package_path`: its name without `.zip` or `.tar.zst`,
 /// then `_backup.tar.zst`, in the game folder.
 fn backupPath(allocator: std.mem.Allocator, directory_path: []const u8, package_path: []const u8) ![]const u8 {
-    const name = try std.fmt.allocPrint(allocator, "{s}_backup.tar.zst", .{packageStem(std.fs.path.basename(package_path))});
+    const name = try std.fmt.allocPrint(allocator, "{s}" ++ backup_suffix, .{packageStem(std.fs.path.basename(package_path))});
     return std.fs.path.join(allocator, &.{ directory_path, name });
 }
 
-/// HPack's steps once every package is applied: Clean, the check, then Delete package. The
-/// update is complete by now, so none of them fails it: each explains its problems on `out`
-/// as warnings. (Ctrl+C still stops them with `error.Interrupted`.)
+/// HPack's steps once every package is applied: Clean, the check, then Delete package, once
+/// the game reports `target_version`. The update is complete by now, so none of them fails it:
+/// each explains its problems on `out` as warnings. (Ctrl+C still stops them with
+/// `error.Interrupted`.)
 fn afterwards(
     scratch: std.mem.Allocator,
     io: std.Io,
     request: ApplyRequest,
     options: Options,
     software: ?integrations.Software,
+    target_version: []const u8,
     hooks: Hooks,
     result: *Result,
 ) !void {
@@ -180,7 +267,31 @@ fn afterwards(
             },
         };
     }
-    if (options.delete_packages) result.deleted_packages = try deletePackages(io, request.package_paths, hooks, out);
+    if (options.delete_packages and try reportsVersion(scratch, io, request, target_version))
+        result.deleted_packages = try deletePackages(io, request.package_paths, hooks, out);
+}
+
+/// Whether the game now reports `target`, the version the packages lead to. Delete package
+/// waits for it; when it isn't so, `out` says why every package is kept.
+fn reportsVersion(scratch: std.mem.Allocator, io: std.Io, request: ApplyRequest, target: []const u8) !bool {
+    const installed = integrations.detectIdentity(scratch, io, request.directory_path) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        // A version that can't be read isn't the one wanted.
+        else => null,
+    };
+    const found = if (installed) |value| value.version else "";
+    if (std.mem.eql(u8, found, target)) return true;
+    const out = request.out;
+    const one = request.package_paths.len == 1;
+    try writeNames(out, request.package_paths, .package);
+    try out.print(" {s} deleted: after the update the game reports {s}, not {s}, so the update may not have worked. Keep {s} until the game has been checked.\n", .{
+        if (one) "wasn't" else "weren't",
+        if (found.len != 0) found else "no version",
+        target,
+        if (one) "it" else "them",
+    });
+    try out.flush();
+    return false;
 }
 
 /// A step after the update that couldn't finish; the update itself stands.
@@ -279,64 +390,90 @@ fn freePaths(allocator: std.mem.Allocator, paths: []const []const u8) void {
     allocator.free(paths);
 }
 
-/// Game files that don't fit refuse the package; voice-pack files too unless `skip_voice`.
-/// Each is listed with its sizes.
-fn refuseMisfits(misfits: []const package_read.Misfit, skip_voice: bool, out: *std.Io.Writer) !void {
+/// Game files that don't fit refuse the packages, before any is applied; voice-pack files too
+/// unless `skip_voice`. Each is listed with its sizes, under its package's name when there are
+/// several.
+fn refuseMisfits(packages: []const package_read.Info, skip_voice: bool, out: *std.Io.Writer) !void {
     var game: usize = 0;
-    for (misfits) |misfit| {
-        if (!misfit.voice) game += 1;
-    }
+    var voice: usize = 0;
+    for (packages) |info| for (info.misfits) |misfit| {
+        if (misfit.voice) voice += 1 else game += 1;
+    };
+    const several = packages.len > 1;
     if (game != 0) {
-        if (game == 1)
+        if (several) {
+            if (game == 1)
+                try out.writeAll("These packages don't fit the game: 1 game file isn't what they expect.\n")
+            else
+                try out.print("These packages don't fit the game: {d} game files aren't what they expect.\n", .{game});
+        } else if (game == 1)
             try out.writeAll("This package doesn't fit the game: 1 game file isn't what it expects.\n")
         else
             try out.print("This package doesn't fit the game: {d} game files aren't what it expects.\n", .{game});
-        for (misfits) |misfit| if (!misfit.voice) try writeMisfit(out, misfit);
+        try writeMisfits(out, packages, false);
         try out.writeAll("Nothing was changed.\n");
         try out.flush();
         return error.Reported;
     }
-    if (misfits.len == 0 or skip_voice) return;
-    if (misfits.len == 1)
-        try out.writeAll("1 voice-pack file doesn't match this package; nothing was changed.\n")
+    if (voice == 0 or skip_voice) return;
+    const which = if (several) "these packages" else "this package";
+    if (voice == 1)
+        try out.print("1 voice-pack file doesn't match {s}; nothing was changed.\n", .{which})
     else
-        try out.print("{d} voice-pack files don't match this package; nothing was changed.\n", .{misfits.len});
-    for (misfits) |misfit| try writeMisfit(out, misfit);
+        try out.print("{d} voice-pack files don't match {s}; nothing was changed.\n", .{ voice, which });
+    try writeMisfits(out, packages, true);
     try out.flush();
     return error.Reported;
 }
 
-fn writeMisfit(out: *std.Io.Writer, misfit: package_read.Misfit) !void {
-    if (misfit.found_size) |found|
-        try out.print("  {s}: expected {d} bytes, found {d}\n", .{ misfit.path, misfit.expected_size, found })
-    else
-        try out.print("  {s}: missing\n", .{misfit.path});
+/// The game files (or with `voice`, the voice-pack files) that don't fit, a row each.
+fn writeMisfits(out: *std.Io.Writer, packages: []const package_read.Info, voice: bool) !void {
+    const several = packages.len > 1;
+    for (packages) |info| {
+        var named = false;
+        for (info.misfits) |misfit| {
+            if (misfit.voice != voice) continue;
+            if (several and !named) {
+                try out.print("  In {s}:\n", .{std.fs.path.basename(info.path)});
+                named = true;
+            }
+            try out.writeAll(if (several) "    " else "  ");
+            if (misfit.found_size) |found|
+                try out.print("{s}: expected {d} bytes, found {d}\n", .{ misfit.path, misfit.expected_size, found })
+            else
+                try out.print("{s}: missing\n", .{misfit.path});
+        }
+    }
 }
 
-/// HPack's menu, the check mode and "Start the update?" (no: `error.Aborted`).
+/// HPack's menu, the check mode and "Start the update?" (no: `error.Aborted`), once for every
+/// package. Back up and Delete package apply to each.
 fn askOptions(
     scratch: std.mem.Allocator,
     request: ApplyRequest,
     summary: package_read.Summary,
     installed: ?integrations.Identity,
 ) !Options {
-    const name = std.fs.path.basename(summary.packages[0].path);
+    var names: std.Io.Writer.Allocating = .init(scratch);
+    try writeNames(&names.writer, request.package_paths, .package);
+    var backup_names: std.Io.Writer.Allocating = .init(scratch);
+    try writeNames(&backup_names.writer, request.package_paths, .backup);
     const from = if (installed) |value| (if (value.version.len != 0) value.version else null) else null;
     const title = try std.fmt.allocPrint(scratch, "Before updating the game {s} -> {s}\nwith {s}:", .{
         from orelse "the current version",
         summary.target_version,
-        name,
+        names.written(),
     });
     const defaults: Options = .{};
     var items = [_]prompter_mod.ToggleItem{
         .{
             .label = "Back up",
-            .description = try std.fmt.allocPrint(scratch, "Save the files this update replaces or deletes into {s}_backup.tar.zst in the game folder.", .{packageStem(name)}),
+            .description = try std.fmt.allocPrint(scratch, "Save the files this update replaces or deletes into {s} in the game folder.", .{backup_names.written()}),
             .checked = defaults.backup,
         },
         .{
             .label = "Delete package",
-            .description = try std.fmt.allocPrint(scratch, "Delete {s} once the update has worked.", .{name}),
+            .description = try std.fmt.allocPrint(scratch, "Delete {s} once the update has worked.", .{names.written()}),
             .checked = defaults.delete_packages,
         },
         .{
@@ -375,6 +512,7 @@ const Recorder = struct {
     choose_label: []const u8 = "",
     choices: []const []const u8 = &.{},
     choose_default: ?usize = null,
+    toggles_asked: usize = 0,
     yes_no: std.ArrayList(Asked) = .empty,
 
     const Asked = struct { label: []const u8, default: bool };
@@ -411,6 +549,7 @@ const Recorder = struct {
 
     fn toggles(context: ?*anyopaque, title: []const u8, items: []prompter_mod.ToggleItem) anyerror!void {
         const self = from(context);
+        self.toggles_asked += 1;
         self.toggles_title = try self.arena.dupe(u8, title);
         const copy = try self.arena.alloc(prompter_mod.ToggleItem, items.len);
         for (items, copy) |item, *kept| kept.* = .{
@@ -444,6 +583,12 @@ fn readGameFile(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const
 }
 
 const voice_path = "Audio/Full/Cn/voice.pck";
+
+/// A package file that makes the game report another version afterwards, as a real update does
+/// (the test game's version comes from its `resources.assets`).
+fn reports(comptime version: []const u8) zift_testing.File {
+    return .{ .path = "ZenlessZoneZeroBeta_Data/resources.assets", .data = "app_version {\"DispatchVersion\":\"" ++ version ++ "\"}" };
+}
 
 test "applyPackages shows HPack's menu and asks to start" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -993,6 +1138,7 @@ test "Delete package removes the package only once the update has worked" {
     const good = try package_read.packagePath(a, root_path, "good", .tar_zstd);
     try zift_testing.writeHdiffPackage(a, io, good, .{
         .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .files = &.{reports("CNBetaWin3.3.4")},
         .version_info = "CNBetaWin3.3.4",
     });
     var none: prompter_mod.Scripted = .{ .answers = &.{} };
@@ -1038,6 +1184,7 @@ test "a package that can't be deleted is named, and the update still stands" {
     const package_path = try package_read.packagePath(a, root_path, "delta", .tar_zstd);
     try zift_testing.writeHdiffPackage(a, io, package_path, .{
         .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .files = &.{reports("CNBetaWin3.3.4")},
         .version_info = "CNBetaWin3.3.4",
     });
 
@@ -1168,7 +1315,7 @@ test "the steps after the update only warn when they can't run" {
     const package_path = try package_read.packagePath(a, root_path, "delta", .tar_zstd);
     try zift_testing.writeHdiffPackage(a, io, package_path, .{
         .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
-        .files = &.{.{ .path = voice_path, .data = "voice" }},
+        .files = &.{ .{ .path = voice_path, .data = "voice" }, reports("CNBetaWin3.3.4") },
         .voice = &.{voice_path},
         .version_info = "CNBetaWin3.3.4",
     });
@@ -1272,4 +1419,303 @@ test "a game file whose patch fails to build stops before the swap" {
         // Byte for byte as it was, with no work folder.
         try std.testing.expectEqualStrings(before, try package_read.snapshot(a, io, tmp.dir, "game"));
     }
+}
+
+/// The file `path` inside the backup at `backup`, unpacked into `<root_path>/<folder>`.
+fn readBackedUp(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root_path: []const u8, backup: []const u8, folder: []const u8, path: []const u8) ![]const u8 {
+    var output: std.Io.Writer.Allocating = .init(a);
+    try @import("../extract.zig").extract(a, io, .{
+        .archive_path = backup,
+        .destination = try std.fs.path.join(a, &.{ root_path, folder }),
+        .strip_single_folder = false,
+        .out = &output.writer,
+    });
+    return dir.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ folder, path }), a, .limited(1 << 20));
+}
+
+test "two packages apply in order with one menu" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const first = try package_read.packagePath(a, root_path, "first", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const second = try package_read.packagePath(a, root_path, "second", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .patches = &.{.{ .path = "a", .old = "abXd", .new = "abXY" }},
+        .files = &.{reports("CNBetaWin3.3.5")},
+        .version_info = "CNBetaWin3.3.5",
+    });
+
+    // Back up, Delete package and Clean on.
+    var recorder: Recorder = .{ .arena = a, .script = .{ .answers = &.{
+        .{ .toggles = &.{ true, true, true } },
+        .{ .choose = 0 },
+        .{ .yes_no = true },
+    } } };
+    var output: std.Io.Writer.Allocating = .init(a);
+    var applied: usize = 99;
+    const result = try apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .applied = &applied,
+        .prompter = recorder.prompter(),
+        .out = &output.writer,
+    });
+    // One menu and one "Start the update?" for both, naming each.
+    try std.testing.expect(recorder.script.finished());
+    try std.testing.expectEqual(@as(usize, 1), recorder.toggles_asked);
+    try std.testing.expectEqualStrings("Before updating the game CNBetaWin3.3.3 -> CNBetaWin3.3.5\nwith first.zip, second.tar.zst:", recorder.toggles_title);
+    try expectItem(recorder.toggle_items[0], "Back up", "Save the files this update replaces or deletes into first_backup.tar.zst, second_backup.tar.zst in the game folder.", false);
+    try expectItem(recorder.toggle_items[1], "Delete package", "Delete first.zip, second.tar.zst once the update has worked.", false);
+    try std.testing.expectEqual(@as(usize, 1), recorder.yes_no.items.len);
+    try std.testing.expectEqualStrings("Start the update?", recorder.yes_no.items[0].label);
+
+    try std.testing.expectEqual(@as(usize, 2), applied);
+    try std.testing.expectEqualStrings("abXY", try readGameFile(a, io, tmp.dir, "a"));
+    // Each package has its own backup, of the game as the one before it left it.
+    try std.testing.expectEqual(@as(usize, 2), result.backups.len);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ game, "first_backup.tar.zst" }), result.backups[0]);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ game, "second_backup.tar.zst" }), result.backups[1]);
+    try std.testing.expectEqualStrings("abcd", try readBackedUp(a, io, tmp.dir, root_path, result.backups[0], "first-backup", "a"));
+    try std.testing.expectEqualStrings("abXd", try readBackedUp(a, io, tmp.dir, root_path, result.backups[1], "second-backup", "a"));
+    // Both are deleted once both have worked.
+    try std.testing.expectEqual(@as(usize, 2), result.deleted_packages);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, first, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, second, .{}));
+    try expectNoWorkFolder(io, tmp.dir, "game");
+}
+
+test "a failing second package leaves the first applied and names what's left" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const first = try package_read.packagePath(a, root_path, "first", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    // Its pkg_version gives `a` another MD5 (the same size): it stops before its swap.
+    const second = try package_read.packagePath(a, root_path, "second", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .patches = &.{.{ .path = "a", .old = "abXd", .new = "abXY" }},
+        .pkg_version = try package_read.manifestRow(a, "a", "abXZ"),
+        .version_info = "CNBetaWin3.3.5",
+    });
+
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    var applied: usize = 99;
+    try std.testing.expectError(error.Reported, apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .options = .{ .delete_packages = true },
+        .applied = &applied,
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    }));
+    try std.testing.expectEqual(@as(usize, 1), applied);
+    try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expect(contains(output.written(), "  a: the new file isn't what the package's file lists say\n"));
+    try std.testing.expect(contains(output.written(), "The update stopped after first.zip. Still to apply: second.tar.zst.\n"));
+    // Nothing afterwards: neither package is deleted.
+    _ = try std.Io.Dir.cwd().statFile(io, first, .{});
+    _ = try std.Io.Dir.cwd().statFile(io, second, .{});
+    try expectNoWorkFolder(io, tmp.dir, "game");
+}
+
+test "a game file a later package doesn't fit refuses them all before anything changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const first = try package_read.packagePath(a, root_path, "first", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    // Made from a 5-byte `a`, and the first package leaves 4 bytes.
+    const second = try package_read.packagePath(a, root_path, "second", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .patches = &.{.{ .path = "a", .old = "abXdX", .new = "abXYZ" }},
+        .version_info = "CNBetaWin3.3.5",
+    });
+    const before = try package_read.snapshot(a, io, tmp.dir, "game");
+
+    // Refused before the menu: nothing is asked.
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    var applied: usize = 99;
+    try std.testing.expectError(error.Reported, apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .applied = &applied,
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), applied);
+    try std.testing.expect(contains(output.written(), "These packages don't fit the game: 1 game file isn't what they expect.\n" ++
+        "  In second.tar.zst:\n" ++
+        "    a: expected 5 bytes, found 4\n" ++
+        "Nothing was changed.\n"));
+    try std.testing.expectEqualStrings(before, try package_read.snapshot(a, io, tmp.dir, "game"));
+}
+
+test "a later package's voice files are classed by an earlier package's audio list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    // The game has no file lists of its own.
+    try package_read.writeGame(a, io, tmp.dir, &.{
+        .{ .path = "a", .data = "abcd" },
+        .{ .path = voice_path, .data = "voice" },
+    });
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    // Its Audio_Chinese_pkg_version names the voice file.
+    const first = try package_read.packagePath(a, root_path, "first", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{
+            .{ .path = "a", .old = "abcd", .new = "abXd" },
+            .{ .path = voice_path, .old = "voice", .new = "voice, newer" },
+        },
+        .voice = &.{voice_path},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    // No audio list, and a pkg_version without the voice file, whose patch fails to build.
+    const second = try package_read.packagePath(a, root_path, "second", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .patches = &.{
+            .{ .path = "a", .old = "abXd", .new = "abXY" },
+            .{ .path = voice_path, .old = "voice, newer", .new = "voice, newest" },
+        },
+        .pkg_version = try package_read.manifestRow(a, "a", "abXY"),
+        .version_info = "CNBetaWin3.3.5",
+    });
+    try lengthenPatch(a, io, root_path, second, .tar_zstd, voice_path ++ ".hdiff");
+
+    // A voice file, by the first package's list: left as the first package made it.
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    var applied: usize = 99;
+    const result = try apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .options = .{},
+        .applied = &applied,
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    });
+    try std.testing.expectEqual(@as(usize, 2), applied);
+    try std.testing.expectEqualStrings("abXY", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expectEqualStrings("voice, newer", try readGameFile(a, io, tmp.dir, voice_path));
+    try std.testing.expectEqual(@as(usize, 1), result.skipped_voice.len);
+    try std.testing.expectEqualStrings(voice_path, result.skipped_voice[0]);
+}
+
+test "a voice file left by two packages is listed once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    // The voice file isn't there, so neither package's patch of it fits.
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const first = try package_read.packagePath(a, root_path, "first", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{
+            .{ .path = "a", .old = "abcd", .new = "abXd" },
+            .{ .path = voice_path, .old = "voice", .new = "voice, newer" },
+        },
+        .voice = &.{voice_path},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const second = try package_read.packagePath(a, root_path, "second", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .patches = &.{
+            .{ .path = "a", .old = "abXd", .new = "abXY" },
+            .{ .path = voice_path, .old = "voice, newer", .new = "voice, newest" },
+        },
+        .voice = &.{voice_path},
+        .version_info = "CNBetaWin3.3.5",
+    });
+
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    const result = try apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .options = .{},
+        .skip_voice_misfits = true,
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    });
+    try std.testing.expectEqualStrings("abXY", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/" ++ voice_path, .{}));
+    try std.testing.expectEqual(@as(usize, 1), result.skipped_voice.len);
+    try std.testing.expectEqualStrings(voice_path, result.skipped_voice[0]);
+}
+
+test "Delete package keeps the packages when the game doesn't report the new version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    // Its version_info says 3.3.4, but it leaves the game's resources.assets at 3.3.3.
+    const package_path = try package_read.packagePath(a, root_path, "delta", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, package_path, .{
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    const result = try applyWith(a, io, .{
+        .package_paths = &.{package_path},
+        .directory_path = game,
+        .options = .{ .delete_packages = true },
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    }, .{ .delete_file = refuseDelete });
+    try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expectEqual(@as(usize, 0), result.deleted_packages);
+    // Not even tried: `refuseDelete` would have been named.
+    try std.testing.expect(!contains(output.written(), "Couldn't delete"));
+    try std.testing.expect(contains(output.written(), "delta.tar.zst wasn't deleted: after the update the game reports CNBetaWin3.3.3, not CNBetaWin3.3.4, so the update may not have worked. Keep it until the game has been checked.\n"));
+    _ = try std.Io.Dir.cwd().statFile(io, package_path, .{});
 }
