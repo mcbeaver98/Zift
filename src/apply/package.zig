@@ -4,6 +4,7 @@
 //! check, Delete package).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const archive = @import("archive.zig");
 const package_marker = @import("package_marker.zig");
@@ -73,12 +74,14 @@ pub const Result = struct {
 /// lists before anything in the game changes; a game file that fails stops it there, and a
 /// voice-pack file that fails is left as it was. With Back up, the files each swap replaces or
 /// deletes are saved right before it, as `<name without .zip/.tar.zst>_backup.tar.zst` in the
-/// game folder. When a package after the first fails or is refused, the ones before it stay
-/// applied, `out` names those still to apply, and the error is returned; `request.applied`
-/// counts the packages applied. Once every package is applied: Clean, the check, then Delete
-/// package (only when the game reports the version they lead to). The update is complete by
-/// then, so their problems are explained on `out` as warnings, not returned. Refusals are
-/// explained on `out` (`error.Reported`); errors reading the packages are `readPackages`' own.
+/// game folder; two packages that would get the same backup name are refused once the menu is
+/// answered, before anything changes. When a package after the first fails or is refused, the
+/// ones before it stay applied, `out` names those still to apply, and the error is returned;
+/// `request.applied` counts the packages applied. Once every package is applied: Clean, the
+/// check, then Delete package (only when the game reports the version they lead to). The
+/// update is complete by then, so their problems are explained on `out` as warnings, not
+/// returned. Refusals are explained on `out` (`error.Reported`); errors reading the packages
+/// are `readPackages`' own.
 ///
 /// While it works, the game folder holds a marker (`package_marker`). What an earlier apply
 /// left is dealt with first: a work folder a stop while building left is removed (unless it's
@@ -157,6 +160,7 @@ pub fn applyWith(allocator: std.mem.Allocator, io: std.Io, request: ApplyRequest
     // As `read` saw them: before the first package changes them.
     const game_lists = try package_read.listsBeforePackages(scratch, io, request.directory_path, software, summary.packages);
     const options = request.options orelse try askOptions(scratch, rest, summary, installed);
+    if (options.backup) try refuseSameBackups(rest.package_paths, request.out);
 
     var run: Run = .{
         .allocator = allocator,
@@ -429,6 +433,24 @@ fn writeNames(out: *std.Io.Writer, package_paths: []const []const u8, which: enu
         switch (which) {
             .package => try out.writeAll(name),
             .backup => try out.print("{s}" ++ backup_suffix, .{packageStem(name)}),
+        }
+    }
+}
+
+/// Back up names each package's backup after it (`backupPath`), so two packages whose names
+/// differ only by `.zip` and `.tar.zst` (or come from different folders) would share one, and
+/// the second would replace the first. That's refused before anything changes (explained,
+/// `error.Reported`). Windows doesn't tell capitals apart in file names, so neither does this there.
+fn refuseSameBackups(package_paths: []const []const u8, out: *std.Io.Writer) !void {
+    for (package_paths, 0..) |path, index| {
+        const stem = packageStem(std.fs.path.basename(path));
+        for (package_paths[0..index]) |earlier| {
+            const other = packageStem(std.fs.path.basename(earlier));
+            const same = if (builtin.target.os.tag == .windows) std.ascii.eqlIgnoreCase(other, stem) else std.mem.eql(u8, other, stem);
+            if (!same) continue;
+            try out.print("Two packages would get the same backup name ({s}" ++ backup_suffix ++ "), so one backup would replace the other. Rename one of them, or turn Back up off.\n", .{other});
+            try out.flush();
+            return error.Reported;
         }
     }
 }
@@ -1071,6 +1093,7 @@ test "a game file that fails its MD5 stops before the swap; a voice file is left
         }));
         try std.testing.expect(std.mem.indexOf(u8, output.written(), "1 game file from this package failed its checks") != null);
         try std.testing.expect(std.mem.indexOf(u8, output.written(), "  a: the new file isn't what the package's file lists say") != null);
+        try std.testing.expect(contains(output.written(), try std.fmt.allocPrint(a, "Nothing from {s} was changed. The package may be damaged: download it again.\n", .{std.fs.path.basename(bad_game)})));
         try std.testing.expectEqualStrings(before, try package_read.snapshot(a, io, tmp.dir, "game"));
 
         // The audio list gives the voice file another MD5: the rest is applied without it.
@@ -1628,7 +1651,7 @@ test "a game file whose patch fails to build stops before the swap" {
         }));
         try std.testing.expect(contains(output.written(), "1 game file from this package failed its checks:\n"));
         try std.testing.expect(contains(output.written(), "  a: the patch couldn't be applied\n"));
-        try std.testing.expect(contains(output.written(), "Nothing was changed."));
+        try std.testing.expect(contains(output.written(), try std.fmt.allocPrint(a, "Nothing from {s} was changed.", .{std.fs.path.basename(package_path)})));
         // Byte for byte as it was, with no work folder.
         try std.testing.expectEqualStrings(before, try package_read.snapshot(a, io, tmp.dir, "game"));
     }
@@ -1746,6 +1769,9 @@ test "a failing second package leaves the first applied and names what's left" {
     try std.testing.expectEqual(@as(usize, 1), applied);
     try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
     try std.testing.expect(contains(output.written(), "  a: the new file isn't what the package's file lists say\n"));
+    // Only the failing package is unchanged: the first one was applied.
+    try std.testing.expect(contains(output.written(), "Nothing from second.tar.zst was changed. The package may be damaged: download it again.\n"));
+    try std.testing.expect(!contains(output.written(), "Nothing was changed."));
     try std.testing.expect(contains(output.written(), "The update stopped after first.zip. Still to apply: second.tar.zst.\n"));
     // Nothing afterwards: neither package is deleted.
     _ = try std.Io.Dir.cwd().statFile(io, first, .{});
@@ -1897,6 +1923,68 @@ test "a voice file left by two packages is listed once" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/" ++ voice_path, .{}));
     try std.testing.expectEqual(@as(usize, 1), result.skipped_voice.len);
     try std.testing.expectEqualStrings(voice_path, result.skipped_voice[0]);
+}
+
+test "Back up refuses two packages that would get the same backup name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    // Their names differ only by .zip and .tar.zst: both backups would be update_backup.tar.zst.
+    const first = try package_read.packagePath(a, root_path, "update", .zip);
+    try zift_testing.writeHdiffPackage(a, io, first, .{
+        .format = .zip,
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const second = try package_read.packagePath(a, root_path, "update", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, second, .{
+        .files = &.{.{ .path = "new.txt", .data = "new" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    const before = try package_read.snapshot(a, io, tmp.dir, "game");
+    const refusal = "Two packages would get the same backup name (update_backup.tar.zst), so one backup would replace the other. Rename one of them, or turn Back up off.\n";
+
+    // Back up ticked in the menu: refused once it's answered, before anything changes.
+    var recorder: Recorder = .{ .arena = a, .script = .{ .answers = &.{
+        .{ .toggles = &.{ true, false, true } },
+        .{ .choose = 0 },
+        .{ .yes_no = true },
+    } } };
+    var output: std.Io.Writer.Allocating = .init(a);
+    var applied: usize = 99;
+    try std.testing.expectError(error.Reported, apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .applied = &applied,
+        .prompter = recorder.prompter(),
+        .out = &output.writer,
+    }));
+    try std.testing.expect(recorder.script.finished());
+    try std.testing.expect(contains(output.written(), refusal));
+    try std.testing.expectEqual(@as(usize, 0), applied);
+    try std.testing.expectEqualStrings(before, try package_read.snapshot(a, io, tmp.dir, "game"));
+
+    // Without Back up, both apply.
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    output.clearRetainingCapacity();
+    _ = try apply(a, io, .{
+        .package_paths = &.{ first, second },
+        .directory_path = game,
+        .options = .{},
+        .applied = &applied,
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    });
+    try std.testing.expectEqual(@as(usize, 2), applied);
+    try std.testing.expect(!contains(output.written(), "same backup name"));
+    try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expectEqualStrings("new", try readGameFile(a, io, tmp.dir, "new.txt"));
 }
 
 test "Delete package keeps the packages when the game doesn't report the new version" {
@@ -2324,7 +2412,13 @@ test "a swap that can't be put back keeps its marker, and one that is put back d
         }, .{ .fail_after_publish = 1, .rollback_conflict = conflict });
         if (conflict) {
             try std.testing.expectError(error.Reported, result);
-            try std.testing.expect(contains(output.written(), "rollback failed"));
+            // In plain words, with what to do; never the error's name or the command line's
+            // developer advice. (The line before it gives the swap's own cause, here the test's.)
+            try std.testing.expect(contains(output.written(), "The update failed part-way through swapping files, and the old files couldn't all be put back, so some game files are new and some aren't. " ++
+                "Run the update again with the same packages to finish the swap. If that can't finish it, " ++ package_marker.repair_advice ++ "\n"));
+            for ([_][]const u8{ "RollbackConflict", "rollback failed", "Inspect the destination", "error:", "Reason:" }) |developer| {
+                try std.testing.expect(!contains(output.written(), developer));
+            }
             // Part old, part new: unfinished, as after a crash, with its recovery data kept.
             try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
             try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/dir/new.txt", .{}));

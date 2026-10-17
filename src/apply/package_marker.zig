@@ -12,6 +12,11 @@ const verify = @import("../verify.zig");
 const transaction = @import("transaction.zig");
 
 pub const file_name = ".zift-package-update";
+/// What to do about a game a swap left part old and part new when it can't be finished, to end
+/// a sentence ("To repair it, ..."). A reinstall over the folder, or a backup unpacked into it,
+/// leaves the marker and the work folders behind, and they keep refusing until they're deleted.
+pub const repair_advice = "install the game again into a new folder, or, after reinstalling it over this folder, delete " ++
+    file_name ++ " and the .zift-work folders in the game folder.";
 /// The marker is written under this name first, then renamed over `file_name`.
 const partial_name = file_name ++ ".partial";
 /// Far more than any real update's plan needs.
@@ -189,7 +194,7 @@ fn checkOutputs(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, marke
         else
             try out.print("  {s}: it's neither in {s} nor in place\n", .{ problem.path, marker.workspace });
     }
-    try out.writeAll("Nothing more was changed. Some game files are new and some aren't, so the game may not start: install it again.\n");
+    try out.writeAll("Nothing more was changed. Some game files are new and some aren't, so the game may not start. To repair it, " ++ repair_advice ++ "\n");
     try out.flush();
     return error.Reported;
 }
@@ -364,7 +369,9 @@ test "finishSwap changes nothing when a built file isn't as the marker says" {
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "The update that was cut short can't be finished: 2 new files aren't as the update left them:\n" ++
         "  b: the copy built in .zift-work is damaged\n" ++
         "  c: it's neither in .zift-work nor in place\n" ++
-        "Nothing more was changed.") != null);
+        "Nothing more was changed. Some game files are new and some aren't, so the game may not start. " ++
+        "To repair it, install the game again into a new folder, or, after reinstalling it over this folder, " ++
+        "delete .zift-package-update and the .zift-work folders in the game folder.\n") != null);
     try std.testing.expectEqualStrings("old b", try tmp.dir.readFileAlloc(io, "b", a, .limited(64)));
     try std.testing.expectEqualStrings("old c", try tmp.dir.readFileAlloc(io, "c", a, .limited(64)));
     try std.testing.expectEqualStrings("remove me", try tmp.dir.readFileAlloc(io, "old.txt", a, .limited(64)));

@@ -48,10 +48,12 @@ pub fn text(err: anyerror) ?[]const u8 {
         error.OnlyZiffSupported => "Only .ziff updates can be applied here.",
         error.NotAnUpdatePackage => "It isn't an update package: it has no hdifffiles.txt.",
         error.PackageDamaged => "The update package is damaged or incomplete. Download it again.",
-        error.PackageVersionUnknown => "The update package doesn't say which game version it leads to.",
+        error.PackageVersionUnknown => "The update package doesn't say which game version it leads to, and the game's own version can't be read.",
         error.SamePackageTwice => "The same update package was given twice.",
         error.NotAnUpdateFile => "It isn't an update file (.ziff, .zip or .tar.zst).",
-        error.InvalidPackageMarker => "The game folder's record of an update in progress (.zift-package-update) is damaged or from a newer Zift, so the update can't be finished. Check the game files, and install the game again if they're wrong.",
+        error.RollbackConflict => "The update failed part-way, and the old files couldn't all be put back, so some files are new and some aren't.",
+        error.PublicationOutcomeUnknown => "Windows couldn't confirm whether a file was replaced. Check the files before trying again.",
+        error.InvalidPackageMarker =>"The game folder's record of an update in progress (.zift-package-update) is damaged or from a newer Zift, so the update can't be finished. Check the game files, and install the game again if they're wrong.",
         else => null,
     };
 }
@@ -96,7 +98,7 @@ test "known errors get plain words and unknown ones a code for bug reports" {
     try std.testing.expectEqualStrings("Something unexpected went wrong (code: SomethingNobodyWorded).", output.written());
     try std.testing.expect(text(error.NoSpaceLeft) != null);
     try std.testing.expect(text(error.SomethingNobodyWorded) == null);
-    for ([_]anyerror{ error.NotAnUpdatePackage, error.PackageDamaged, error.PackageVersionUnknown, error.SamePackageTwice, error.NotAnUpdateFile, error.InvalidPackageMarker }) |package_error| {
+    for ([_]anyerror{ error.NotAnUpdatePackage, error.PackageDamaged, error.PackageVersionUnknown, error.SamePackageTwice, error.NotAnUpdateFile, error.InvalidPackageMarker, error.RollbackConflict, error.PublicationOutcomeUnknown }) |package_error| {
         try std.testing.expect(text(package_error) != null);
     }
 }

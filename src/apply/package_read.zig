@@ -47,12 +47,17 @@ pub const Info = struct {
     manifests: []const manifest_mod.MetadataFile,
 };
 
-pub const VersionSource = enum { version_info, resources_assets };
+/// Where the version the packages lead to comes from: a package's `version_info`, a package's
+/// `resources.assets` (whole or patched), or, when no package states or changes it, the game's
+/// own version, which the packages leave as it is (`unchanged`, as for a voice pack).
+pub const VersionSource = enum { version_info, resources_assets, unchanged };
 
 pub const Summary = struct {
     packages: []const Info,
     /// From the last package that states the version (`version_info`) or changes it
-    /// (`resources.assets`): a later package's change beats an earlier `version_info`.
+    /// (`resources.assets`): a later package's change beats an earlier `version_info`. When
+    /// none does, the game's own version, which they leave as it is (`version_from` is
+    /// `unchanged`).
     target_version: []const u8,
     version_from: VersionSource,
     /// The largest single package's need: they apply one after another.
@@ -75,8 +80,10 @@ pub const ReadRequest = struct {
 /// changes nothing. The version comes from the last package that states it
 /// (`version_info`) or changes it (`resources.assets`). A changed `resources.assets` is
 /// built as a copy in a work folder in the game folder, which is removed again; with
-/// `check_fit` off, a change the game's file already has is skipped.
-/// Errors: `error.NotAnUpdatePackage`, `error.PackageDamaged`, `error.PackageVersionUnknown`,
+/// `check_fit` off, a change the game's file already has is skipped. When no package states
+/// or changes it, the packages leave the game's own version as it is (`unchanged`).
+/// Errors: `error.NotAnUpdatePackage`, `error.PackageDamaged`, `error.PackageVersionUnknown`
+/// (no package states or changes the version, and the game's own can't be read either),
 /// `error.SamePackageTwice`, and `error.SourcePreflightFailed` when that `resources.assets`
 /// patch doesn't fit the game's file. Errors reading the game's file lists are returned as
 /// they are. Progress ("Reading") goes to `request.out`. Everything returned is allocated
@@ -114,7 +121,7 @@ pub fn read(allocator: std.mem.Allocator, io: std.Io, request: ReadRequest) !Sum
         info.* = try describe(scratch, io, game, package, content.*, infos[0..index], &left, &lists, request.check_fit);
         space = @max(space, info.space_required);
     }
-    const target = try targetVersion(scratch, io, game, request, packages, contents);
+    const target = try targetVersion(scratch, io, game, request, packages, contents, installed);
     return copySummary(allocator, .{
         .packages = infos,
         .target_version = target.full,
@@ -599,7 +606,8 @@ const Target = struct { full: []const u8, from: VersionSource };
 
 /// The version the packages lead to: from the last package that states it (`version_info`)
 /// or changes it (`resources.assets`), so a later package's change beats an earlier
-/// `version_info`.
+/// `version_info`. When none does, they leave the game (`installed`) at its own version
+/// (`unchanged`); `error.PackageVersionUnknown` when that can't be read.
 fn targetVersion(
     scratch: std.mem.Allocator,
     io: std.Io,
@@ -607,6 +615,7 @@ fn targetVersion(
     request: ReadRequest,
     packages: []const Package,
     contents: []const Contents,
+    installed: ?integrations.Identity,
 ) !Target {
     var index = contents.len;
     while (index != 0) {
@@ -620,7 +629,9 @@ fn targetVersion(
         }
     }
     setFailed(request, contents.len -| 1);
-    return error.PackageVersionUnknown;
+    const own = if (installed) |value| value.version else "";
+    if (own.len == 0) return error.PackageVersionUnknown;
+    return .{ .full = own, .from = .unchanged };
 }
 
 /// How a package changes a `<Name>_Data/resources.assets`: a whole new one, or a patch.
@@ -1033,14 +1044,50 @@ test "readPackages refuses packages it can't use" {
     try tmp.dir.writeFile(io, .{ .sub_path = "flipped.zip", .data = stored });
     try expectRefused(a, io, &.{try packagePath(a, root_path, "flipped", .zip)}, game, error.PackageDamaged, 0);
 
-    // Nothing says which version it leads to.
-    const unversioned = try packagePath(a, root_path, "unversioned", .tar_zstd);
-    try zift_testing.writeHdiffPackage(a, io, unversioned, .{ .files = &.{.{ .path = "new.txt", .data = "new" }} });
-    try expectRefused(a, io, &.{unversioned}, game, error.PackageVersionUnknown, 0);
-
     // The same package twice.
     try expectRefused(a, io, &.{ good, good }, game, error.SamePackageTwice, 1);
 }
+
+test "readPackages leaves the game at its own version when no package states or changes it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    for ([_]zift_testing.PackageFormat{ .zip, .tar_zstd }) |format| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_path = try testRoot(a, &tmp.sub_path);
+        try writeGame(a, io, tmp.dir, &.{.{ .path = voice_path, .data = "old voice" }});
+        try tmp.dir.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta_Data/resources.assets", .data = resources_334 });
+        const game = try std.fs.path.join(a, &.{ root_path, "game" });
+        // A voice pack: no version_info, and resources.assets isn't touched.
+        const voice = try packagePath(a, root_path, "voice", format);
+        try zift_testing.writeHdiffPackage(a, io, voice, .{
+            .format = format,
+            .patches = &.{.{ .path = voice_path, .old = "old voice", .new = "new voice" }},
+            .voice = &.{voice_path},
+        });
+
+        var output: std.Io.Writer.Allocating = .init(a);
+        const summary = try root.readPackages(a, io, .{ .paths = &.{voice}, .directory = game, .out = &output.writer });
+        try std.testing.expectEqualStrings("CNBetaWin3.3.4", summary.target_version);
+        try std.testing.expectEqual(VersionSource.unchanged, summary.version_from);
+        try std.testing.expectEqual(@as(usize, 0), summary.packages[0].misfits.len);
+
+        // After a package that states the version, the voice pack leaves that one.
+        const update = try packagePath(a, root_path, "update", format);
+        try zift_testing.writeHdiffPackage(a, io, update, .{ .format = format, .files = &.{.{ .path = "new.txt", .data = "new" }}, .version_info = "CNBetaWin3.3.5" });
+        const both = try root.readPackages(a, io, .{ .paths = &.{ update, voice }, .directory = game, .out = &output.writer });
+        try std.testing.expectEqualStrings("CNBetaWin3.3.5", both.target_version);
+        try std.testing.expectEqual(VersionSource.version_info, both.version_from);
+
+        // A game whose own version can't be read either: nothing says which version it is.
+        try tmp.dir.writeFile(io, .{ .sub_path = "game/ZenlessZoneZeroBeta_Data/resources.assets", .data = "no version here" });
+        try expectRefused(a, io, &.{voice}, game, error.PackageVersionUnknown, 0);
+    }
+}
+
+const voice_path = "Audio/Full/Cn/voice.pck";
 
 test "readPackages finds game and voice files that don't fit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -52,7 +52,10 @@ pub const Options = struct {
 ///   folder is made, then `swapping`, with the swap's plan, right before the swap. It's removed
 ///   after the work folder, and on every error but one: a swap that fails and can't be put back
 ///   (`error.RollbackConflict`) leaves the game part old and part new, so its marker stays, as
-///   after a crash, and the work folder keeps its recovery data;
+///   after a crash, and the work folder keeps its recovery data. That, and a swap Windows can't
+///   confirm, are explained in plain words with what to do (`error.Reported`);
+/// - a game file that fails names the package nothing was changed from, since the packages
+///   before it may have changed the game;
 /// - Ctrl+C before the swap stops it with nothing changed (`error.Interrupted`); once the swap
 ///   has started, it finishes, and `package.zig` notices the stop afterwards.
 pub const PackageMode = struct {
@@ -1297,10 +1300,26 @@ fn applyStandardZip(
     commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, options.package, out) catch |err| {
         crashed = err == error.SimulatedCrash;
         part_swapped = crashed or err == error.RollbackConflict;
-        return reportApplyError(out, delta_path, directory_path, err);
+        return reportSwapError(out, delta_path, directory_path, err, options.package != null);
     };
     try out.writeByte('\n');
     if (had_errors or stage.errors != 0) return error.CompletedWithErrors;
+}
+
+/// `reportApplyError` for an error from the swap. In package mode, a swap that failed and
+/// couldn't be put back, or one Windows couldn't confirm, is told in plain words with what to
+/// do, since the game may be part old and part new.
+fn reportSwapError(out: *std.Io.Writer, delta_path: []const u8, directory_path: []const u8, err: anyerror, package: bool) anyerror {
+    if (!package) return reportApplyError(out, delta_path, directory_path, err);
+    out.writeAll(switch (err) {
+        error.RollbackConflict => "The update failed part-way through swapping files, and the old files couldn't all be put back, so some game files are new and some aren't. " ++
+            "Run the update again with the same packages to finish the swap. If that can't finish it, " ++ package_marker.repair_advice ++ "\n",
+        error.PublicationOutcomeUnknown => "The update failed while swapping files, and Windows couldn't confirm whether a game file was replaced. " ++
+            "The old files were put back, but check the game files before running the update again. If any are wrong, " ++ package_marker.repair_advice ++ "\n",
+        else => return reportApplyError(out, delta_path, directory_path, err),
+    }) catch return err;
+    out.flush() catch return err;
+    return error.Reported;
 }
 
 fn stageGuardedHdiff(
@@ -2014,7 +2033,7 @@ fn applyStandardTar(
     commitStage(allocator, io, &workspace, &preflight_directory, &stage, &mutations, options.package, out) catch |err| {
         crashed = err == error.SimulatedCrash;
         part_swapped = crashed or err == error.RollbackConflict;
-        return reportApplyError(out, delta_path, directory_path, err);
+        return reportSwapError(out, delta_path, directory_path, err, options.package != null);
     };
     try out.writeByte('\n');
     if (had_errors or stage.errors != 0) return error.CompletedWithErrors;
@@ -2429,7 +2448,8 @@ fn settlePackageStage(
             try writePackageFailure(out, failure.err);
             try out.writeByte('\n');
         }
-        try out.writeAll("Nothing was changed. The package may be damaged: download it again.\n");
+        // Packages before this one may have changed the game already.
+        try out.print("Nothing from {s} was changed. The package may be damaged: download it again.\n", .{mode.ids[mode.current].name});
         try out.flush();
         return error.Reported;
     }

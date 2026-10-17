@@ -128,9 +128,11 @@ pub const ReadPackagesRequest = package_read.ReadRequest;
 /// Reads hdiff update packages (`.zip` or `.tar.zst` with `hdifffiles.txt` and
 /// `deletefiles.txt`), in the order they apply, against the game in `request.directory`,
 /// and changes nothing. Each package is read whole once, so a damaged or cut-short one is
-/// found here. Says which version they lead to, which patched files don't fit the game
-/// (game or voice-pack files), and the free space applying them needs.
-/// `error.NotAnUpdatePackage`, `error.PackageDamaged`, `error.PackageVersionUnknown` or
+/// found here. Says which version they lead to (the game's own, `.unchanged`, when no package
+/// states or changes it, as with a voice pack), which patched files don't fit the game (game
+/// or voice-pack files), and the free space applying them needs.
+/// `error.NotAnUpdatePackage`, `error.PackageDamaged`, `error.PackageVersionUnknown` (no
+/// version from the packages, and the game's can't be read either) or
 /// `error.SamePackageTwice` (and `error.SourcePreflightFailed` when the version can only come
 /// from a `resources.assets` patch that doesn't fit the game's file), with `request.failed`
 /// naming the package. Everything returned is allocated with `allocator`.
@@ -153,7 +155,8 @@ pub const PackageResult = package_apply.Result;
 /// package after the first fails, the ones before it stay applied (`request.applied` counts
 /// them) and `request.out` names those still to apply. `README.txt` and `.Gale/` aren't
 /// installed. HPack's options: Back up saves the files each package replaces or deletes into
-/// `<name>_backup.tar.zst` in the game folder before its swap (`result.backups`), and once
+/// `<name>_backup.tar.zst` in the game folder before its swap (`result.backups`; two packages
+/// that would get the same backup name are refused before anything changes), and once
 /// every package is applied come Clean (StreamingAssets), the check (`result.check_problems`)
 /// and Delete package (`result.deleted_packages`, only when the game reports the new version),
 /// whose problems are warnings on `request.out`, not errors. Refusals are explained on
