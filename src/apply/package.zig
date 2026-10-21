@@ -29,6 +29,7 @@ pub const Options = struct {
     backup: bool = false,
     delete_packages: bool = false,
     clean: bool = true,
+    /// With `clean` on, `none` still checks the sizes (`basic`): Clean's own check did before.
     check: CheckMode = .none,
 };
 
@@ -463,9 +464,10 @@ fn backupPath(allocator: std.mem.Allocator, directory_path: []const u8, package_
 }
 
 /// HPack's steps once every package is applied: Clean, the check, then Delete package, once
-/// the game reports `target_version`. The update is complete by now, so none of them fails it:
-/// each explains its problems on `out` as warnings, and Ctrl+C during one skips the rest
-/// (`stopped_after_swap`) instead of returning `error.Interrupted`.
+/// the game reports `target_version`. Clean leaves checking to the check, so each problem is
+/// listed once. The update is complete by now, so none of them fails it: each explains its
+/// problems on `out` as warnings, and Ctrl+C during one skips the rest (`stopped_after_swap`)
+/// instead of returning `error.Interrupted`.
 fn afterwards(
     scratch: std.mem.Allocator,
     io: std.Io,
@@ -478,17 +480,21 @@ fn afterwards(
 ) !void {
     const out = request.out;
     if (options.clean) {
-        // Normal scope (StreamingAssets), without asking, listing each file it removes.
-        clean_mod.run(scratch, io, request.directory_path, false, true, false, true, request.prompter, out) catch |err| switch (err) {
+        clean_mod.runAfterUpdate(scratch, io, request.directory_path, request.prompter, out) catch |err| switch (err) {
             error.Interrupted => return stopAfterSwap(out, options, result),
             error.Canceled, error.OutOfMemory => return err,
-            // Explained already: what Clean's own size check found, or a file it couldn't remove.
-            error.CompletedWithErrors => {},
+            // Each file it couldn't remove is named already.
+            error.CompletedWithErrors => {
+                try out.writeAll("Clean couldn't remove some files (shown above). The update itself is complete.\n");
+                try out.flush();
+            },
             else => try warnUnfinished(out, "Clean", err),
         };
     }
-    if (options.check != .none) {
-        result.check_problems = checkFiles(scratch, io, request.directory_path, software, options.check, out) catch |err| switch (err) {
+    // See `Options.check`.
+    const check: CheckMode = if (options.check == .none and options.clean) .basic else options.check;
+    if (check != .none) {
+        result.check_problems = checkFiles(scratch, io, request.directory_path, software, check, out) catch |err| switch (err) {
             error.Interrupted => return stopAfterSwap(out, options, result),
             error.Canceled, error.OutOfMemory => return err,
             else => blk: {
@@ -1531,6 +1537,96 @@ test "Basic and Full checks report problems without failing" {
         }
         try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
     }
+}
+
+test "with Clean on, each problem is listed once, by the check" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const Case = struct { clean: bool, check: CheckMode, problems: usize };
+    const cases = [_]Case{
+        .{ .clean = true, .check = .basic, .problems = 1 },
+        .{ .clean = true, .check = .full, .problems = 1 },
+        // Clean checked the sizes on its own before, so None still does.
+        .{ .clean = true, .check = .none, .problems = 1 },
+        .{ .clean = false, .check = .none, .problems = 0 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_path = try package_read.testRoot(a, &tmp.sub_path);
+        try package_read.writeGame(a, io, tmp.dir, &.{.{ .path = "a", .data = "abcd" }});
+        const game = try std.fs.path.join(a, &.{ root_path, "game" });
+        const package_path = try package_read.packagePath(a, root_path, "delta", .tar_zstd);
+        try zift_testing.writeHdiffPackage(a, io, package_path, .{
+            .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+            // Listed, and not in the game.
+            .unchanged = &.{.{ .path = "gone", .data = "gone" }},
+            .version_info = "CNBetaWin3.3.4",
+        });
+
+        var none: prompter_mod.Scripted = .{ .answers = &.{} };
+        var output: std.Io.Writer.Allocating = .init(a);
+        const result = try apply(a, io, .{
+            .package_paths = &.{package_path},
+            .directory_path = game,
+            .options = .{ .clean = case.clean, .check = case.check },
+            .prompter = none.prompter(),
+            .out = &output.writer,
+        });
+        try std.testing.expectEqual(case.problems, result.check_problems);
+        try std.testing.expectEqual(case.problems, std.mem.count(u8, output.written(), "gone is missing"));
+        try std.testing.expect(!contains(output.written(), ui.completed_with_errors));
+    }
+}
+
+extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, disposition: u32, flags: u32, template: ?*anyopaque) callconv(.winapi) std.os.windows.HANDLE;
+extern "kernel32" fn CloseHandle(handle: std.os.windows.HANDLE) callconv(.winapi) std.os.windows.BOOL;
+
+test "a file Clean can't remove is named, and the update stands" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const stale = "ZenlessZoneZeroBeta_Data/StreamingAssets/stale.blk";
+    const root_path = try package_read.testRoot(a, &tmp.sub_path);
+    try package_read.writeGame(a, io, tmp.dir, &.{
+        .{ .path = "a", .data = "abcd" },
+        .{ .path = stale, .data = "stale" },
+    });
+    const game = try std.fs.path.join(a, &.{ root_path, "game" });
+    const package_path = try package_read.packagePath(a, root_path, "delta", .tar_zstd);
+    try zift_testing.writeHdiffPackage(a, io, package_path, .{
+        .patches = &.{.{ .path = "a", .old = "abcd", .new = "abXd" }},
+        .version_info = "CNBetaWin3.3.4",
+    });
+    // Another program has it open and lets others read it but not delete it, so Clean sees it
+    // and Windows won't delete it.
+    const generic_read = 0x80000000;
+    const share_read_write = 0x1 | 0x2;
+    const open_existing = 3;
+    const held = CreateFileW(try std.unicode.utf8ToUtf16LeAllocZ(a, try std.fs.path.join(a, &.{ game, stale })), generic_read, share_read_write, null, open_existing, 0, null);
+    if (held == std.os.windows.INVALID_HANDLE_VALUE) return error.CantHoldOpen;
+    defer _ = CloseHandle(held);
+
+    var none: prompter_mod.Scripted = .{ .answers = &.{} };
+    var output: std.Io.Writer.Allocating = .init(a);
+    _ = try apply(a, io, .{
+        .package_paths = &.{package_path},
+        .directory_path = game,
+        .options = .{ .clean = true },
+        .prompter = none.prompter(),
+        .out = &output.writer,
+    });
+    try std.testing.expectEqualStrings("abXd", try readGameFile(a, io, tmp.dir, "a"));
+    try std.testing.expectEqualStrings("stale", try readGameFile(a, io, tmp.dir, stale));
+    try std.testing.expect(contains(output.written(), "Cleaning: " ++ stale));
+    try std.testing.expect(contains(output.written(), "Clean couldn't remove some files (shown above). The update itself is complete.\n"));
+    try std.testing.expect(!contains(output.written(), ui.completed_with_errors));
 }
 
 test "the steps after the update only warn when they can't run" {

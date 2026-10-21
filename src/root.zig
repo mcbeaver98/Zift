@@ -582,6 +582,30 @@ test "clean can list the files it would remove before asking" {
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "old.blk") == null);
 }
 
+test "clean on its own checks the listed files afterwards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta.exe", .data = "1" });
+    try tmp.dir.createDirPath(io, "ZenlessZoneZeroBeta_Data/StreamingAssets");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta_Data/StreamingAssets/old.blk", .data = "leftover" });
+    // md5("1") and md5("2"); a.blk isn't in the game.
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_version", .data = "{\"remoteName\":\"ZenlessZoneZeroBeta.exe\",\"md5\":\"c4ca4238a0b923820dcc509a6f75849b\",\"fileSize\":1}\n" ++
+        "{\"remoteName\":\"ZenlessZoneZeroBeta_Data/StreamingAssets/a.blk\",\"md5\":\"c81e728d9d4c2f636f067f89cc14862c\",\"fileSize\":1}\n" });
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    var none: ScriptedPrompter = .{ .answers = &.{} };
+    try std.testing.expectError(error.CompletedWithErrors, clean(allocator, io, .{ .directory = root, .assume_yes = true, .list_files = true, .prompter = none.prompter(), .out = &output.writer }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "ZenlessZoneZeroBeta_Data/StreamingAssets/old.blk", .{}));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "a.blk is missing"));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Check found 1 problem.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Completed with errors (shown above).") != null);
+}
+
 test "an update stopped part-way is unfinished until the same .ziff finishes it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

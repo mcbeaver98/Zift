@@ -84,6 +84,28 @@ pub fn run(
     prompter: prompter_mod.Prompter,
     out: *std.Io.Writer,
 ) !void {
+    return runWith(allocator, io, directory, complete, assume_yes, verify_md5, list_files, false, prompter, out);
+}
+
+/// Clean as a step of a package update: normal scope, without asking, listing each file it
+/// removes. It doesn't check the game's files (the update's check does), and a file it couldn't
+/// remove returns `error.CompletedWithErrors` without "Completed with errors": the caller words it.
+pub fn runAfterUpdate(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, prompter: prompter_mod.Prompter, out: *std.Io.Writer) !void {
+    return runWith(allocator, io, directory, false, true, false, true, true, prompter, out);
+}
+
+fn runWith(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    directory: []const u8,
+    complete: bool,
+    assume_yes: bool,
+    verify_md5: bool,
+    list_files: bool,
+    after_update: bool,
+    prompter: prompter_mod.Prompter,
+    out: *std.Io.Writer,
+) !void {
     const detected = (integrations.detect(io, directory) catch |err| return reportCleanAccessError(out, directory, err)) orelse {
         try ui.warning(out);
         try out.writeAll("Software not supported.");
@@ -147,7 +169,7 @@ pub fn run(
         var had_errors = false;
         try out.writeByte('\n');
         try ui.writeSuccessLine(out, "Nothing to clean.");
-        if (authoritative_expected) {
+        if (authoritative_expected and !after_update) {
             try out.writeByte('\n');
             had_errors = checkOrVerify(allocator, io, directory, expected, verify_md5, out) catch |err| return reportCleanAccessError(out, directory, err);
         }
@@ -205,8 +227,9 @@ pub fn run(
         try progress.finish();
     }
 
-    if (authoritative_expected) had_errors = (checkOrVerify(allocator, io, directory, expected, verify_md5, out) catch |err| return reportCleanAccessError(out, directory, err)) or had_errors;
+    if (authoritative_expected and !after_update) had_errors = (checkOrVerify(allocator, io, directory, expected, verify_md5, out) catch |err| return reportCleanAccessError(out, directory, err)) or had_errors;
     try out.writeByte('\n');
+    if (after_update and had_errors) return error.CompletedWithErrors;
     try ui.complete(out, had_errors);
 }
 
