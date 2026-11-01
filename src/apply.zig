@@ -29,6 +29,10 @@ pub const Request = struct {
     /// `.ziff` only: a target shared with another folder (a hard link) gets its own copy first,
     /// so the other folder's file keeps the old content. Off: such a target is refused.
     copy_shared: bool = false,
+    /// `.ziff` only: targets to leave as they are (paths relative to the game folder, either
+    /// slash, any letter case). Their files aren't written or checked, and the update can still
+    /// finish. A path that isn't a target of the `.ziff` is `error.NotAnUpdateTarget`.
+    leave: []const []const u8 = &.{},
 };
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request) !void {
@@ -429,6 +433,7 @@ fn applyZiff(
         .available_space = storage.available(io, directory_path) catch null,
         .force_space = options.force,
         .copy_shared = request.copy_shared,
+        .leave = request.leave,
         .confirm = ZiffConfirmation.callback,
         .confirm_context = &confirmation,
         .progress = &progress,

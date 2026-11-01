@@ -47,6 +47,10 @@ pub const Options = struct {
     /// A target with more than one name (a hard link, such as another program's copy) gets its
     /// own copy before it's written, so the other name keeps the old content. Off: refused.
     copy_shared: bool = false,
+    /// Targets to leave as they are (paths relative to the game folder, either slash, any letter
+    /// case): their units count as finished without writing, and verification skips them. A
+    /// path that isn't a target of the package is `error.NotAnUpdateTarget` before any change.
+    leave: []const []const u8 = &.{},
     confirm: ?ConfirmFn = null,
     confirm_context: ?*anyopaque = null,
     verify_finished: bool = false,
@@ -244,6 +248,8 @@ const Context = struct {
     /// Units finished in this run, or found already final when resuming. `state.next` moves over
     /// every finished unit in a row, so units finished out of order count once the gap closes.
     finished_units: []bool,
+    /// Per file: a target `Options.leave` names.
+    left_files: []bool,
     preserved_live: u64 = 0,
     release_cursor: usize = 0,
     dirty_directories: std.StringHashMapUnmanaged(void) = .empty,
@@ -338,6 +344,8 @@ const Context = struct {
         for (c.plan.files, 0..) |file, index| {
             try interrupt.check();
             defer if (c.options.progress) |progress| progress.complete(0, 1);
+            // A file left as it is isn't written, so its old version needn't fit.
+            if (c.left_files[index]) continue;
             c.checkFile(index) catch |err| {
                 try c.issue(index, "Checking source", err);
                 c.unavailable_files[index] = true;
@@ -470,7 +478,7 @@ const Context = struct {
     }
     fn displace(c: *Context) !void {
         for (c.plan.files, 0..) |file, index| if (file.displaced) {
-            if (c.unavailable_files[index]) continue;
+            if (c.unavailable_files[index] or c.left_files[index]) continue;
             c.displaceFile(index) catch |err| {
                 try c.issue(index, "Preserving source", err);
                 c.unavailable_files[index] = true;
@@ -727,7 +735,8 @@ const Context = struct {
             if (info.save[mid].range.end() <= cursor) lo = mid + 1 else hi = mid;
         }
         r_index = lo;
-        const overwritten = if (info.writer) |writer| unit_index >= writer else false;
+        // A file left as it is is never overwritten: its old content stays where it is.
+        const overwritten = if (info.writer) |writer| unit_index >= writer and !c.left_files[file_index] else false;
         while (cursor < end) {
             const active = overwritten and r_index < info.save.len and info.save[r_index].range.offset <= cursor;
             var stop = end;
@@ -785,7 +794,7 @@ const Context = struct {
         while (c.state.next < c.directory.units.len) {
             const unit = c.directory.units[@intCast(c.state.next)];
             const index = unit.target;
-            if (!try c.recoveryHashMatches(index)) break;
+            if (!c.left_files[index] and !try c.recoveryHashMatches(index)) break;
             c.state.next += 1;
             c.stats.units_recovered += 1;
             try c.event("finished-output-recovered");
@@ -1030,6 +1039,7 @@ const Context = struct {
         for (c.directory.ops) |op| {
             try interrupt.check();
             defer if (c.options.progress) |progress| progress.advanceWork(0, 1);
+            if (c.left_files[op.target]) continue;
             const expected = c.directory.files[op.target];
             const parent_path = parentPath(expected.path);
             if (!have_held or !std.mem.eql(u8, held_parent, parent_path)) {
@@ -1360,6 +1370,7 @@ test "final verification hashes independent directories with bounded workers" {
         .unavailable_files = &.{},
         .blocked_units = &.{},
         .finished_units = &.{},
+        .left_files = &.{},
     };
     const groups = [_]VerifyGroup{
         .{ .first = 0, .count = 1, .representative_path = files[0].path, .planned_bytes = a_bytes.len },
@@ -1668,6 +1679,165 @@ test "the space estimate counts own copies" {
     var with: Seen = .{};
     try std.testing.expectError(error.ApplyNotConfirmed, run(a, io, package, &opened, root, .{ .copy_shared = true, .confirm = Seen.confirm, .confirm_context = &with }));
     try std.testing.expect(with.extra >= without.extra + s.old.len);
+}
+
+/// Test helper: `<root>/delta.ziff` from `<root>/made-from` to `<root>/target`, every file in one
+/// group, so a file can be made from another's old content. Same names are changes.
+fn buildGroupedDelta(a: std.mem.Allocator, io: std.Io, root_path: []const u8) !void {
+    const source_path = try std.fs.path.join(a, &.{ root_path, "made-from" });
+    const target_path = try std.fs.path.join(a, &.{ root_path, "target" });
+    var old = try tree.inventory(a, io, source_path, null, null);
+    var new = try tree.inventory(a, io, target_path, null, null);
+    var changes: std.ArrayList(@import("../plan.zig").Change) = .empty;
+    var added: std.ArrayList(u32) = .empty;
+    for (new.files, 0..) |file, i| {
+        if (old.findIndex(file.path)) |source| try changes.append(a, .{ .source = source, .target = @intCast(i) }) else try added.append(a, @intCast(i));
+    }
+    const sources = try a.alloc(u32, old.files.len);
+    for (sources, 0..) |*index, i| index.* = @intCast(i);
+    const targets = try a.alloc(u32, new.files.len);
+    for (targets, 0..) |*index, i| index.* = @intCast(i);
+    var groups = [_]@import("../plan.zig").Group{.{ .source = sources, .target = targets }};
+    var prepared = try ziff_plan.build(a, io, &old, &new, .{ .changed = changes.items, .added = added.items, .removed = &.{}, .groups = &groups }, null, "old", "new");
+    defer prepared.deinit();
+    const package_path = try std.fs.path.join(a, &.{ root_path, "delta.ziff" });
+    _ = try ziff_create.create(a, io, &prepared.header, &prepared.directory, .{ .source_root = source_path, .target_root = target_path, .source_manifest = prepared.source_manifest, .container_path = package_path }, .{ .target_observations = &new });
+}
+
+/// `count` copies of `line`.
+fn lines(a: std.mem.Allocator, line: []const u8, count: usize) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    for (0..count) |_| try out.writer.writeAll(line);
+    return out.written();
+}
+
+/// Writes `data` at `path` under the tmp folder, making its folder.
+fn put(io: std.Io, tmp: *std.testing.TmpDir, path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| try tmp.dir.createDirPath(io, parent);
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = data });
+}
+
+test "leaving targets finishes the update complete and leaves them byte-for-byte" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const m_old = try lines(a, "missing file, version one\n", 600);
+    const t_old = try lines(a, "short file, version one\n", 600);
+    const g_old = try lines(a, "fine file, version one\n", 600);
+    for ([_]struct { []const u8, []const u8 }{ .{ "m", m_old }, .{ "t", t_old }, .{ "g", g_old } }) |file| {
+        try put(io, &tmp, try std.fmt.allocPrint(a, "made-from/{s}", .{file[0]}), file[1]);
+        try put(io, &tmp, try std.fmt.allocPrint(a, "target/{s}", .{file[0]}), try std.mem.concat(a, u8, &.{ file[1], "two" }));
+    }
+    // The game: no `m`, a `t` shorter than the update was made from, `g` as expected.
+    try put(io, &tmp, "source/t", t_old[0 .. t_old.len / 2]);
+    try put(io, &tmp, "source/g", g_old);
+    const root_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try buildGroupedDelta(a, io, root_path);
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+
+    // Paths as a player's tools may write them: either slash, any letter case.
+    const stats = try run(a, io, package, &opened, root, .{ .leave = &.{ "m", "T" }, .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), stats.errors);
+    try std.testing.expect(!try unfinished(io, root));
+    try std.testing.expectError(error.FileNotFound, root.statFile(io, "m", .{}));
+    try std.testing.expectEqualStrings(t_old[0 .. t_old.len / 2], try root.readFileAlloc(io, "t", a, .unlimited));
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ g_old, "two" }), try root.readFileAlloc(io, "g", a, .unlimited));
+}
+
+test "a left file other targets read from still gives them its old content" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const l_old = try lines(a, "left file, version one\n", 800);
+    const x_new = try std.mem.concat(a, u8, &.{ l_old, "made from l" });
+    try put(io, &tmp, "made-from/l", l_old);
+    try put(io, &tmp, "target/l", try std.mem.concat(a, u8, &.{ try lines(a, "left file, version two!\n", 300), "end" }));
+    try put(io, &tmp, "target/x", x_new);
+    try put(io, &tmp, "source/l", l_old);
+    const root_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try buildGroupedDelta(a, io, root_path);
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+    const stats = try run(a, io, package, &opened, root, .{ .leave = &.{"l"}, .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), stats.errors);
+    try std.testing.expectEqualStrings(l_old, try root.readFileAlloc(io, "l", a, .unlimited));
+    try std.testing.expectEqualStrings(x_new, try root.readFileAlloc(io, "x", a, .unlimited));
+}
+
+test "leave refuses a path that isn't a target" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const g_old = try lines(a, "fine file, version one\n", 600);
+    try put(io, &tmp, "made-from/g", g_old);
+    try put(io, &tmp, "target/g", try std.mem.concat(a, u8, &.{ g_old, "two" }));
+    try put(io, &tmp, "source/g", g_old);
+    const root_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try buildGroupedDelta(a, io, root_path);
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+    try std.testing.expectError(error.NotAnUpdateTarget, run(a, io, package, &opened, root, .{ .leave = &.{"not-in-the-update"} }));
+    try std.testing.expectError(error.FileNotFound, root.statFile(io, work_name, .{}));
+    try std.testing.expectEqualStrings(g_old, try root.readFileAlloc(io, "g", a, .unlimited));
+}
+
+test "an apply leaving files that stops is listed again by the check" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const m_old = try lines(a, "missing file, version one\n", 600);
+    for ([_][]const u8{ "g1", "g2", "m" }) |name| {
+        const old = if (std.mem.eql(u8, name, "m")) m_old else try lines(a, try std.fmt.allocPrint(a, "{s}, version one\n", .{name}), 600);
+        try put(io, &tmp, try std.fmt.allocPrint(a, "made-from/{s}", .{name}), old);
+        try put(io, &tmp, try std.fmt.allocPrint(a, "target/{s}", .{name}), try std.mem.concat(a, u8, &.{ old, "two" }));
+        if (!std.mem.eql(u8, name, "m")) try put(io, &tmp, try std.fmt.allocPrint(a, "source/{s}", .{name}), old);
+    }
+    const root_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try buildGroupedDelta(a, io, root_path);
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+    const Stop = struct {
+        fn event(_: ?*anyopaque, name: []const u8, _: u64) !void {
+            if (std.mem.eql(u8, name, "output-synced")) interrupt.request();
+        }
+    };
+    defer interrupt.reset();
+    try std.testing.expectError(error.Interrupted, run(a, io, package, &opened, root, .{ .leave = &.{"m"}, .event = Stop.event }));
+    interrupt.reset();
+    try std.testing.expect(try unfinished(io, root));
+    const again = try check(a, io, package, &opened, root);
+    try std.testing.expectEqual(@as(usize, 1), again.cant.len);
+    try std.testing.expectEqualStrings("m", again.cant[0].path);
+    try std.testing.expectEqual(CantReason.missing, again.cant[0].reason);
 }
 
 test "a rerun reads another file's old content correctly after an earlier attempt rewrote that file" {
@@ -2183,6 +2353,29 @@ const Decoder = struct {
     }
 };
 
+/// Per file of the package: whether `leave` names it. Paths are matched with either slash and
+/// in any letter case; one that isn't a target the package writes is `error.NotAnUpdateTarget`.
+fn leftFiles(a: std.mem.Allocator, directory: ziff.Directory, plan: plan_mod.Plan, leave: []const []const u8) ![]bool {
+    const left = try a.alloc(bool, directory.files.len);
+    @memset(left, false);
+    outer: for (leave) |wanted| {
+        for (directory.files, 0..) |file, index| {
+            if (plan.files[index].writer == null or file.path.len != wanted.len) continue;
+            const same = for (file.path, wanted) |x, y| {
+                const lhs = if (x == '\\') '/' else std.ascii.toLower(x);
+                const rhs = if (y == '\\') '/' else std.ascii.toLower(y);
+                if (lhs != rhs) break false;
+            } else true;
+            if (same) {
+                left[index] = true;
+                continue :outer;
+            }
+        }
+        return error.NotAnUpdateTarget;
+    }
+    return left;
+}
+
 /// Each unit's replay recipe; empty ones for a package without patches.
 fn recipesOf(a: std.mem.Allocator, opened: *const ziff_file.Opened) ![]const ziff.Replay {
     var has_patch = false;
@@ -2394,6 +2587,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
     const plan = try plan_mod.build(a, opened.directory, recipes);
     plan_span.end(io);
     const package_id = try packageId(a, io, package, opened);
+    const left_files = try leftFiles(a, opened.directory, plan, options.leave);
     root.createDir(io, work_name, @fromBackingInt(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
@@ -2418,7 +2612,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
     @memset(blocked_units, false);
     const finished_units = try a.alloc(bool, opened.directory.units.len);
     @memset(finished_units, false);
-    var context: Context = .{ .a = a, .io = io, .root = root, .work = work, .package = package, .directory = opened.directory, .recipes = recipes, .plan = plan, .state = .{ .package = package_id, .units = opened.directory.units.len, .files = opened.directory.files.len }, .options = options, .cache = try Cache.init(a, plan.files.len, handleCapacity(options.source_handle_capacity)), .buffer = try a.alloc(u8, options.buffer_bytes), .write_buffer = try a.alloc(u8, options.write_buffer_bytes), .patch_buffer = try a.alloc(u8, options.patch_buffer_bytes), .verification_buffer = if (options.verify_finished) try a.alloc(u8, options.buffer_bytes) else &.{}, .verified_targets = verified_targets, .unavailable_files = unavailable_files, .blocked_units = blocked_units, .finished_units = finished_units };
+    var context: Context = .{ .a = a, .io = io, .root = root, .work = work, .package = package, .directory = opened.directory, .recipes = recipes, .plan = plan, .state = .{ .package = package_id, .units = opened.directory.units.len, .files = opened.directory.files.len }, .options = options, .cache = try Cache.init(a, plan.files.len, handleCapacity(options.source_handle_capacity)), .buffer = try a.alloc(u8, options.buffer_bytes), .write_buffer = try a.alloc(u8, options.write_buffer_bytes), .patch_buffer = try a.alloc(u8, options.patch_buffer_bytes), .verification_buffer = if (options.verify_finished) try a.alloc(u8, options.buffer_bytes) else &.{}, .verified_targets = verified_targets, .unavailable_files = unavailable_files, .blocked_units = blocked_units, .finished_units = finished_units, .left_files = left_files };
     defer context.cache.deinit(io);
     context.stats.source_handle_limit = context.cache.slots.len;
     const previous: ?State = blk: {
@@ -2505,6 +2699,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
         try interrupt.check();
         const target_index = opened.directory.units[index].target;
         const before = context.state.next;
+        // A target left as it is counts as finished, untouched.
+        if (context.left_files[target_index]) {
+            context.finishedUnit(index);
+            if (context.state.next > before) try context.finishUnit(before);
+            continue;
+        }
         // An earlier attempt may have finished units past `next` (errors don't stop the loop):
         // those aren't run again. Its preserved sources stay until `next` passes their last use.
         if (context.stats.resumed and try context.finalAlready(index)) {
