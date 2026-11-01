@@ -26,6 +26,9 @@ pub const Request = struct {
     assume_yes: bool = false,
     prompter: Prompter,
     out: *std.Io.Writer,
+    /// `.ziff` only: a target shared with another folder (a hard link) gets its own copy first,
+    /// so the other folder's file keeps the old content. Off: such a target is refused.
+    copy_shared: bool = false,
 };
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request) !void {
@@ -425,6 +428,7 @@ fn applyZiff(
         .verify_finished = options.verify,
         .available_space = storage.available(io, directory_path) catch null,
         .force_space = options.force,
+        .copy_shared = request.copy_shared,
         .confirm = ZiffConfirmation.callback,
         .confirm_context = &confirmation,
         .progress = &progress,

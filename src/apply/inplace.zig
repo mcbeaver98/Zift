@@ -44,6 +44,9 @@ pub const Options = struct {
     issue_context: ?*anyopaque = null,
     available_space: ?u64 = null,
     force_space: bool = false,
+    /// A target with more than one name (a hard link, such as another program's copy) gets its
+    /// own copy before it's written, so the other name keeps the old content. Off: refused.
+    copy_shared: bool = false,
     confirm: ?ConfirmFn = null,
     confirm_context: ?*anyopaque = null,
     verify_finished: bool = false,
@@ -362,7 +365,7 @@ const Context = struct {
         if (file.required and stat.size < file.required_length) return error.SourceTooShort;
         if (file.writer == null and !file.removed and stat.size != c.directory.files[index].size)
             try c.issue(index, "Checking unchanged file", error.FinishedSizeMismatch);
-        if (file.writer != null and stat.nlink != 1) return error.UnsafeTargetHardlink;
+        if (file.writer != null and stat.nlink != 1 and !c.options.copy_shared) return error.UnsafeTargetHardlink;
         if (try fs.sameOpenFile(c.io, object, c.package)) return error.InstallObjectIsPackage;
     }
     fn observeForEstimate(c: *Context, index: usize) !void {
@@ -433,6 +436,9 @@ const Context = struct {
             peak = @max(peak, balance + live);
             balance += @as(i128, try round.bytes(c.directory.files[index].size)) - @as(i128, try round.bytes(file.observed_size));
             if (file.observed_size == 0) balance += 4096;
+            // An own copy of a shared target: the other name keeps the old file's space.
+            if (c.options.copy_shared and file.observed_size != 0 and !file.observed_single_link)
+                balance += try round.bytes(file.observed_size);
             peak = @max(peak, balance + live);
             // single-link estimate invalid after shape changes
             pending_names = pending_names or !file.observed_single_link or displaced or c.stats.resumed;
@@ -758,7 +764,8 @@ const Context = struct {
         defer file.close(c.io);
         const stat = try file.stat(c.io);
         if (stat.kind != .file or stat.size != expected.size) return false;
-        if (stat.nlink != 1) return error.UnsafeTargetHardlink;
+        // A shared target isn't the update's output yet: with `copy_shared` it's copied and written.
+        if (stat.nlink != 1) return if (c.options.copy_shared) false else error.UnsafeTargetHardlink;
         if (c.options.progress) |progress| progress.phase("Recovering", expected.size, 0);
         const hashed = try hashOpenExpected(
             c.io,
@@ -793,6 +800,34 @@ const Context = struct {
         try c.checkpoint();
         try c.reclaim();
     }
+    /// Gives the target `basename` in `dir` its own copy when it has more than one name (a hard
+    /// link): the whole file is copied to `<basename>.zift-own`, synced, then renamed over it, so
+    /// the other name keeps the old content. A stop leaves either the shared original or the
+    /// finished copy under the target's name; a `.zift-own` left by a crash is replaced.
+    fn ownCopy(c: *Context, file_index: usize, dir: std.Io.Dir, basename: []const u8) !void {
+        const temp = try std.fmt.allocPrint(c.a, "{s}.zift-own", .{basename});
+        defer c.a.free(temp);
+        dir.deleteFile(c.io, temp) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        const stat = dir.statFile(c.io, basename, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        if (stat.kind != .file or stat.nlink == 1) return;
+        // Windows won't replace a file this process still has open.
+        c.cache.invalidate(c.io, file_index);
+        try dir.copyFile(basename, dir, temp, c.io, .{});
+        {
+            var copy = try fs.openReadWrite(c.io, dir, temp);
+            defer copy.close(c.io);
+            try c.sync(copy);
+        }
+        try c.event("own-copy-written");
+        try dir.rename(temp, dir, basename, c.io);
+        try c.syncDir(dir);
+    }
     fn execute(c: *Context, index: usize) !void {
         const unit = c.directory.units[index];
         const target_index = unit.target;
@@ -802,6 +837,7 @@ const Context = struct {
         defer setup_span.end(c.io);
         var parent = try c.outputParent(target.path);
         defer parent.close(c.io);
+        if (c.options.copy_shared) try c.ownCopy(target_index, parent.dir, parent.basename);
         var created = false;
         var output = fs.openReadWrite(c.io, parent.dir, parent.basename) catch |err| switch (err) {
             error.FileNotFound => blk: {
@@ -1478,6 +1514,160 @@ test "a resumed apply doesn't rerun a unit whose target is already final" {
         try std.testing.expectEqualStrings(expected, try root.readFileAlloc(io, name, a, .unlimited));
     }
     try std.testing.expect((try decodeState(try root.readFileAlloc(io, ".zift-work/state", a, .unlimited))).complete);
+}
+
+/// Test fixture: a game folder `source` whose file `s` is also `outside/s` (a hard link), and a
+/// `.ziff` that changes `s`. Returns the old and new content of `s`.
+fn sharedFixture(a: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) !struct { old: []const u8, new: []const u8 } {
+    try tmp.dir.createDir(io, "source", .default_dir);
+    try tmp.dir.createDir(io, "target", .default_dir);
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    var old: std.Io.Writer.Allocating = .init(a);
+    for (0..600) |_| try old.writer.writeAll("shared sound, version one\n");
+    const new = try std.mem.concat(a, u8, &.{ old.written(), "version two" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/s", .data = old.written() });
+    try fs.hardLinkInTmp(a, tmp, "outside/s", "source/s");
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/s", .data = new });
+    // The delta is made from a separate copy of the old file, so making it reads no hard link.
+    try tmp.dir.createDir(io, "made-from", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "made-from/s", .data = old.written() });
+    const root_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try buildDeltaFrom(a, io, root_path, "made-from", &.{"s"});
+    return .{ .old = old.written(), .new = new };
+}
+
+/// `buildChangedDelta`, with the old folder named `old_folder` instead of `source`.
+fn buildDeltaFrom(a: std.mem.Allocator, io: std.Io, root_path: []const u8, old_folder: []const u8, names: []const []const u8) !void {
+    const source_path = try std.fs.path.join(a, &.{ root_path, old_folder });
+    const target_path = try std.fs.path.join(a, &.{ root_path, "target" });
+    var old = try tree.inventory(a, io, source_path, null, null);
+    var new = try tree.inventory(a, io, target_path, null, null);
+    const changes = try a.alloc(@import("../plan.zig").Change, names.len);
+    const groups = try a.alloc(@import("../plan.zig").Group, names.len);
+    for (changes, groups, 0..) |*change, *group, i| {
+        change.* = .{ .source = @intCast(i), .target = @intCast(i) };
+        const one = try a.alloc(u32, 1);
+        one[0] = @intCast(i);
+        group.* = .{ .source = one, .target = one };
+    }
+    var prepared = try ziff_plan.build(a, io, &old, &new, .{ .changed = changes, .added = &.{}, .removed = &.{}, .groups = groups }, null, "old", "new");
+    defer prepared.deinit();
+    const package_path = try std.fs.path.join(a, &.{ root_path, "delta.ziff" });
+    _ = try ziff_create.create(a, io, &prepared.header, &prepared.directory, .{ .source_root = source_path, .target_root = target_path, .source_manifest = prepared.source_manifest, .container_path = package_path }, .{ .target_observations = &new });
+}
+
+fn linksOf(io: std.Io, dir: std.Io.Dir, path: []const u8) !u64 {
+    var file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    return (try file.stat(io)).nlink;
+}
+
+test "copy_shared updates a hard-linked target and leaves the other name as it was" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try sharedFixture(a, io, &tmp);
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+
+    // Without the option the shared file is refused, as before.
+    const refused = try run(a, io, package, &opened, root, .{});
+    try std.testing.expect(refused.errors != 0);
+    try std.testing.expectEqualStrings(s.old, try root.readFileAlloc(io, "s", a, .unlimited));
+
+    const copied = try run(a, io, package, &opened, root, .{ .copy_shared = true, .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), copied.errors);
+    try std.testing.expectEqualStrings(s.new, try root.readFileAlloc(io, "s", a, .unlimited));
+    try std.testing.expectEqualStrings(s.old, try tmp.dir.readFileAlloc(io, "outside/s", a, .unlimited));
+    try std.testing.expectEqual(@as(u64, 1), try linksOf(io, root, "s"));
+    try std.testing.expectError(error.FileNotFound, root.statFile(io, "s.zift-own", .{}));
+}
+
+test "a stop during an own copy resumes to the right content under both names" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try sharedFixture(a, io, &tmp);
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+    const Stop = struct {
+        fn event(_: ?*anyopaque, name: []const u8, _: u64) !void {
+            if (std.mem.eql(u8, name, "own-copy-written")) interrupt.request();
+        }
+    };
+    defer interrupt.reset();
+    try std.testing.expectError(error.Interrupted, run(a, io, package, &opened, root, .{ .copy_shared = true, .event = Stop.event }));
+    interrupt.reset();
+    const resumed = try run(a, io, package, &opened, root, .{ .copy_shared = true, .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), resumed.errors);
+    try std.testing.expectEqualStrings(s.new, try root.readFileAlloc(io, "s", a, .unlimited));
+    try std.testing.expectEqualStrings(s.old, try tmp.dir.readFileAlloc(io, "outside/s", a, .unlimited));
+    try std.testing.expectError(error.FileNotFound, root.statFile(io, "s.zift-own", .{}));
+}
+
+test "a leftover .zift-own is replaced, never used" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try sharedFixture(a, io, &tmp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "source/s.zift-own", .data = "junk from a crash" });
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+    const applied = try run(a, io, package, &opened, root, .{ .copy_shared = true, .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), applied.errors);
+    try std.testing.expectEqualStrings(s.new, try root.readFileAlloc(io, "s", a, .unlimited));
+    try std.testing.expectEqualStrings(s.old, try tmp.dir.readFileAlloc(io, "outside/s", a, .unlimited));
+    try std.testing.expectError(error.FileNotFound, root.statFile(io, "s.zift-own", .{}));
+}
+
+test "the space estimate counts own copies" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try sharedFixture(a, io, &tmp);
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+    const Seen = struct {
+        extra: u64 = 0,
+        fn confirm(raw: ?*anyopaque, preview: Preview) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.extra = preview.estimated_extra_bytes;
+            return false;
+        }
+    };
+    var without: Seen = .{};
+    try std.testing.expectError(error.ApplyNotConfirmed, run(a, io, package, &opened, root, .{ .confirm = Seen.confirm, .confirm_context = &without }));
+    var with: Seen = .{};
+    try std.testing.expectError(error.ApplyNotConfirmed, run(a, io, package, &opened, root, .{ .copy_shared = true, .confirm = Seen.confirm, .confirm_context = &with }));
+    try std.testing.expect(with.extra >= without.extra + s.old.len);
 }
 
 test "a rerun reads another file's old content correctly after an earlier attempt rewrote that file" {
