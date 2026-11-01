@@ -923,13 +923,7 @@ const Context = struct {
         }
     }
     fn readsRange(c: *const Context, unit_index: usize, start: u64, end: u64) bool {
-        const reads = c.recipes[unit_index].reads;
-        const first = std.sort.partitionPoint(plan_mod.Range, reads, start, struct {
-            fn before(at: u64, range: plan_mod.Range) bool {
-                return range.end() <= at;
-            }
-        }.before);
-        return first < reads.len and reads[first].offset < end;
+        return readsRangeOf(c.recipes[unit_index].reads, start, end);
     }
     fn blocked(c: *const Context, index: usize) bool {
         if (c.blocked_units[index]) return true;
@@ -1999,6 +1993,201 @@ const Decoder = struct {
     }
 };
 
+/// Each unit's replay recipe; empty ones for a package without patches.
+fn recipesOf(a: std.mem.Allocator, opened: *const ziff_file.Opened) ![]const ziff.Replay {
+    var has_patch = false;
+    for (opened.directory.units) |unit| has_patch = has_patch or unit.kind == .patch_zar26;
+    if (has_patch and opened.directory.replays.len == 0) return error.MissingInplaceRecipes;
+    if (opened.directory.replays.len != 0) return opened.directory.replays;
+    const empty = try a.alloc(ziff.Replay, opened.directory.units.len);
+    @memset(empty, .{});
+    return empty;
+}
+
+/// The identity `.zift-work/state` records, binding a stopped apply to its package.
+fn packageId(a: std.mem.Allocator, io: std.Io, package: std.Io.File, opened: *const ziff_file.Opened) !ids.Digest {
+    const header = try ziff.encodeHeader(a, opened.header);
+    var footer: [64]u8 = undefined;
+    try exact(io, package, &footer, opened.file_size - footer.len);
+    var binding = std.crypto.hash.Blake3.init(.{});
+    binding.update(header);
+    binding.update(&footer);
+    var package_id: ids.Digest = undefined;
+    binding.final(&package_id.bytes);
+    return package_id;
+}
+
+/// Why a target can't be produced as things stand.
+pub const CantReason = enum {
+    /// A file it's made from (usually its own old version) isn't there.
+    missing,
+    /// Its own old version is shorter than the update was made from.
+    different_version,
+    /// It's made from another file that's missing, a different version, or already rewritten.
+    depends_on,
+};
+pub const Cant = struct {
+    /// The target, relative to the game folder, with '/'.
+    path: []const u8,
+    reason: CantReason,
+    /// The file that's missing or a different version: `path` itself, or another file.
+    from: []const u8,
+};
+pub const Shared = struct { path: []const u8, size: u64 };
+pub const Check = struct {
+    cant: []const Cant = &.{},
+    /// Targets with more than one link that can be produced; `copy_shared` copies them first.
+    shared: []const Shared = &.{},
+    shared_bytes: u64 = 0,
+};
+
+/// What applying `opened` to `root` would meet, without changing anything: no `.zift-work` is
+/// made. For an apply of this package that was stopped part-way, a target already holding its
+/// final content doesn't count, and a source with a preserved copy in `.zift-work` isn't checked
+/// (the apply reads it from there). Content that differs at the right size is only found while
+/// applying. Everything returned is allocated with `allocator`.
+pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opened: *const ziff_file.Opened, root: std.Io.Dir) !Check {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const directory = opened.directory;
+    const recipes = try recipesOf(a, opened);
+    const plan = try plan_mod.build(a, directory, recipes);
+
+    var work: ?std.Io.Dir = null;
+    defer if (work) |*dir| dir.close(io);
+    var state_bytes: [state_length + 1]u8 = undefined;
+    if (root.readFile(io, work_name ++ "/state", &state_bytes)) |bytes| {
+        const state = try decodeState(bytes);
+        if (!state.package.eql(try packageId(a, io, package, opened))) {
+            if (!state.complete) return error.DifferentInterruptedPackage;
+        } else if (state.complete) {
+            return .{};
+        } else {
+            work = try root.openDir(io, work_name, .{ .access_sub_paths = true, .follow_symlinks = false });
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    }
+
+    const buffer = try a.alloc(u8, 1024 * 1024);
+    const final = try a.alloc(bool, directory.units.len);
+    @memset(final, false);
+    if (work != null) for (directory.units, 0..) |unit, index| {
+        final[index] = try targetFinal(io, root, directory.files[unit.target], buffer);
+    };
+
+    // Why each source can't give its old content, if it can't.
+    const Gone = enum { missing, short, rewritten };
+    const gone = try a.alloc(?Gone, plan.files.len);
+    @memset(gone, null);
+    for (plan.files, 0..) |file, index| {
+        if (!file.required) continue;
+        if (work) |dir| {
+            var name_buffer: [32]u8 = undefined;
+            if (artifactIn(io, dir, try sourceName(&name_buffer, index, true)) or
+                artifactIn(io, dir, try sourceName(&name_buffer, index, false))) continue;
+            if (file.writer) |writer| if (final[writer]) {
+                gone[index] = .rewritten;
+                continue;
+            };
+        }
+        var object = fs.openReadBeneath(io, root, directory.files[index].path) catch |err| switch (err) {
+            error.FileNotFound, error.PathAncestorNotDirectory, error.IsDir, error.NotDir => {
+                gone[index] = .missing;
+                continue;
+            },
+            else => |e| return e,
+        };
+        defer object.close(io);
+        if ((try object.stat(io)).size < file.required_length) gone[index] = .short;
+    }
+
+    var cant: std.ArrayList(Cant) = .empty;
+    var shared: std.ArrayList(Shared) = .empty;
+    var shared_bytes: u64 = 0;
+    for (directory.units, 0..) |unit, index| {
+        if (final[index]) continue;
+        const target = unit.target;
+        var found: ?Cant = null;
+        var start: u64 = 0;
+        for (directory.sources[unit.source_first..][0..unit.source_count]) |ref| {
+            const end = start + ref.length;
+            defer start = end;
+            const why = gone[ref.file] orelse continue;
+            if (!readsRangeOf(recipes[index].reads, start, end)) continue;
+            const from = directory.files[ref.file].path;
+            if (ref.file == target) {
+                found = .{ .path = from, .from = from, .reason = switch (why) {
+                    .missing => .missing,
+                    .short => .different_version,
+                    .rewritten => .depends_on,
+                } };
+                break;
+            }
+            if (found == null) found = .{ .path = directory.files[target].path, .from = from, .reason = .depends_on };
+        }
+        const path = directory.files[target].path;
+        const observed = try observe(io, root, path);
+        // Unchanged ranges are kept in place in the target ("skips"), so it must reach them.
+        const skips = recipes[index].skips;
+        if (found == null and skips.len != 0) {
+            if (observed) |seen| {
+                if (seen.size < skips[skips.len - 1].end()) found = .{ .path = path, .from = path, .reason = .different_version };
+            } else found = .{ .path = path, .from = path, .reason = .missing };
+        }
+        if (found) |one| {
+            try cant.append(allocator, .{ .path = try allocator.dupe(u8, one.path), .reason = one.reason, .from = try allocator.dupe(u8, one.from) });
+            continue;
+        }
+        const seen = observed orelse continue;
+        if (seen.links == 1) continue;
+        try shared.append(allocator, .{ .path = try allocator.dupe(u8, path), .size = seen.size });
+        shared_bytes +|= seen.size;
+    }
+    return .{ .cant = try cant.toOwnedSlice(allocator), .shared = try shared.toOwnedSlice(allocator), .shared_bytes = shared_bytes };
+}
+
+/// Whether the target `expected` already holds its final content (read only).
+fn targetFinal(io: std.Io, root: std.Io.Dir, expected: ziff.FileEntry, buffer: []u8) !bool {
+    var file = fs.openReadBeneath(io, root, expected.path) catch |err| switch (err) {
+        error.FileNotFound, error.PathAncestorNotDirectory, error.IsDir, error.NotDir => return false,
+        else => |e| return e,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size != expected.size) return false;
+    return (try hashOpenExpected(io, file, expected, buffer, null)).matches;
+}
+
+/// The file at `path`'s size and number of names (hard links), or null when there's no file.
+fn observe(io: std.Io, root: std.Io.Dir, path: []const u8) !?struct { size: u64, links: u64 } {
+    var file = fs.openReadBeneath(io, root, path) catch |err| switch (err) {
+        error.FileNotFound, error.PathAncestorNotDirectory, error.IsDir, error.NotDir => return null,
+        else => |e| return e,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return null;
+    return .{ .size = stat.size, .links = stat.nlink };
+}
+
+fn artifactIn(io: std.Io, work: std.Io.Dir, name: []const u8) bool {
+    _ = work.statFile(io, name, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+/// Whether a recipe's `reads` touch the range `[start, end)` of a unit's concatenated sources.
+fn readsRangeOf(reads: []const plan_mod.Range, start: u64, end: u64) bool {
+    const first = std.sort.partitionPoint(plan_mod.Range, reads, start, struct {
+        fn before(at: u64, range: plan_mod.Range) bool {
+            return range.end() <= at;
+        }
+    }.before);
+    return first < reads.len and reads[first].offset < end;
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opened: *const ziff_file.Opened, root: std.Io.Dir, options: Options) !Stats {
     try interrupt.check();
     if (options.checkpoint_units == 0 or options.buffer_bytes == 0 or options.buffer_bytes > 64 * 1024 * 1024) return error.InvalidInplaceOptions;
@@ -2009,28 +2198,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var has_patch = false;
-    for (opened.directory.units) |unit| has_patch = has_patch or unit.kind == .patch_zar26;
-    if (has_patch and opened.directory.replays.len == 0) return error.MissingInplaceRecipes;
-    const recipes: []const ziff.Replay = if (opened.directory.replays.len != 0)
-        opened.directory.replays
-    else recipes: {
-        const empty = try a.alloc(ziff.Replay, opened.directory.units.len);
-        @memset(empty, .{});
-        break :recipes empty;
-    };
+    const recipes = try recipesOf(a, opened);
     var plan_span = profile.begin(io, "inplace: dependency plan");
     defer plan_span.end(io);
     const plan = try plan_mod.build(a, opened.directory, recipes);
     plan_span.end(io);
-    const header = try ziff.encodeHeader(a, opened.header);
-    var footer: [64]u8 = undefined;
-    try exact(io, package, &footer, opened.file_size - footer.len);
-    var binding = std.crypto.hash.Blake3.init(.{});
-    binding.update(header);
-    binding.update(&footer);
-    var package_id: ids.Digest = undefined;
-    binding.final(&package_id.bytes);
+    const package_id = try packageId(a, io, package, opened);
     root.createDir(io, work_name, @fromBackingInt(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,

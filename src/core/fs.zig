@@ -2045,11 +2045,17 @@ pub fn hardLinkInTmp(
     defer allocator.free(existing_path);
     const new_path = try std.fs.path.join(allocator, &.{ root, new });
     defer allocator.free(new_path);
+    try hardLinkPath(allocator, existing_path, new_path);
+}
+
+/// Makes `new_path` a second name (hard link) of the file at `existing_path`. Windows only:
+/// `Io.Threaded.dirHardLink` is unsupported there.
+pub fn hardLinkPath(allocator: std.mem.Allocator, existing_path: []const u8, new_path: []const u8) !void {
+    if (comptime builtin.target.os.tag != .windows) return error.OperationUnsupported;
     const existing_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, existing_path);
     defer allocator.free(existing_w);
     const new_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, new_path);
     defer allocator.free(new_w);
-
     if (!CreateHardLinkW(new_w.ptr, existing_w.ptr, null).toBool()) {
         return windows.unexpectedError(windows.GetLastError());
     }

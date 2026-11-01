@@ -106,6 +106,36 @@ pub fn applyDelta(allocator: std.mem.Allocator, io: std.Io, request: ApplyReques
     return apply.run(allocator, io, request);
 }
 
+const inplace = @import("apply/inplace.zig");
+pub const ZiffCheckRequest = struct { delta_path: []const u8, directory_path: []const u8 };
+pub const ZiffCantReason = inplace.CantReason;
+pub const ZiffCant = inplace.Cant;
+pub const ZiffShared = inplace.Shared;
+pub const ZiffCheck = inplace.Check;
+
+/// What applying the `.ziff` at `request.delta_path` to `request.directory_path` would meet,
+/// without changing anything (no `.zift-work` is made): the targets it can't produce as things
+/// stand (`cant`, with why), and the targets shared with another folder (`shared`, hard links,
+/// which `ApplyRequest.copy_shared` gives their own copy). For an update of this `.ziff` that was
+/// stopped part-way, targets already holding their final content don't count.
+/// `error.OnlyZiffSupported` for another kind of file, `error.DifferentInterruptedPackage` when
+/// another `.ziff`'s update was stopped part-way there. Everything returned is allocated with
+/// `allocator`.
+pub fn checkZiff(allocator: std.mem.Allocator, io: std.Io, request: ZiffCheckRequest) !ZiffCheck {
+    const fs = @import("core/fs.zig");
+    var container = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(request.delta_path) orelse ".", .{});
+    defer container.close(io);
+    const name = std.fs.path.basename(request.delta_path);
+    if (try classify.classify(io, container, name) != .ziff) return error.OnlyZiffSupported;
+    var package = try fs.openReadContentAuthority(io, container, name);
+    defer package.close(io);
+    var opened = try ziff_file.openFile(allocator, io, package);
+    defer opened.deinit();
+    var install = try std.Io.Dir.cwd().openDir(io, request.directory_path, .{ .access_sub_paths = true, .iterate = true });
+    defer install.close(io);
+    return inplace.check(allocator, io, package, &opened, install);
+}
+
 pub const UpdateFileKind = enum { ziff, archive };
 
 /// From the first bytes: a `.ziff`, or a ZIP or zstd archive (an hdiff package, or not:
@@ -308,12 +338,76 @@ pub const testing = struct {
         try ziff_file.finish(scratch, io, dir, name, .{ .files = files, .ops = ops, .units = units, .sources = &.{}, .removed = &.{} });
     }
 
+    /// A file a `.ziff` changes (`old` is its version before; null for a file it adds).
+    pub const Changed = struct { path: []const u8, old: ?[]const u8, new: []const u8 };
+
+    pub const Delta = struct {
+        software: Software = .zzz,
+        source_version: []const u8,
+        target_version: []const u8,
+        files: []const Changed,
+    };
+
+    /// Writes a real `.ziff` at `path`, made from a pretend old folder (each `old`) and new
+    /// folder (each `new`) as Zift's own creation does, so a changed file is patched from old
+    /// content. A file's `new` should reuse old content (old plus a tail, say) so its unit reads
+    /// it; every file is in one group, so a file can be made from another's old content.
+    pub fn writeDelta(allocator: std.mem.Allocator, io: std.Io, path: []const u8, delta: Delta) !void {
+        const tree = @import("tree.zig");
+        const plan = @import("plan.zig");
+        const ziff_plan = @import("create/ziff_plan.zig");
+        const ziff_create = @import("create/ziff.zig");
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const old_path = try std.fmt.allocPrint(a, "{s}.old", .{path});
+        const new_path = try std.fmt.allocPrint(a, "{s}.new", .{path});
+        const cwd = std.Io.Dir.cwd();
+        defer cwd.deleteTree(io, old_path) catch {};
+        defer cwd.deleteTree(io, new_path) catch {};
+        for (delta.files) |file| {
+            if (file.old) |old| try writePath(a, io, old_path, file.path, old);
+            try writePath(a, io, new_path, file.path, file.new);
+        }
+        try cwd.createDirPath(io, old_path);
+        var old = try tree.inventory(a, io, old_path, null, null);
+        var new = try tree.inventory(a, io, new_path, null, null);
+        var changed: std.ArrayList(plan.Change) = .empty;
+        var added: std.ArrayList(u32) = .empty;
+        for (delta.files) |file| {
+            const target = new.findIndex(file.path) orelse return error.DeltaFileMissing;
+            if (file.old != null)
+                try changed.append(a, .{ .source = old.findIndex(file.path) orelse return error.DeltaFileMissing, .target = target })
+            else
+                try added.append(a, target);
+        }
+        const sources = try a.alloc(u32, old.files.len);
+        for (sources, 0..) |*index, i| index.* = @intCast(i);
+        const targets = try a.alloc(u32, new.files.len);
+        for (targets, 0..) |*index, i| index.* = @intCast(i);
+        var groups = [_]plan.Group{.{ .source = sources, .target = targets }};
+        var prepared = try ziff_plan.build(a, io, &old, &new, .{ .changed = changed.items, .added = added.items, .removed = &.{}, .groups = &groups }, delta.software, delta.source_version, delta.target_version);
+        defer prepared.deinit();
+        _ = try ziff_create.create(a, io, &prepared.header, &prepared.directory, .{ .source_root = old_path, .target_root = new_path, .source_manifest = prepared.source_manifest, .container_path = path }, .{ .target_observations = &new });
+    }
+
+    fn writePath(allocator: std.mem.Allocator, io: std.Io, root: []const u8, sub_path: []const u8, data: []const u8) !void {
+        const full = try std.fs.path.join(allocator, &.{ root, sub_path });
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(full).?);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full, .data = data });
+    }
+
+    /// Makes `new_path` a second name (hard link) of the file at `existing_path`, as the
+    /// LiveAudio tool does with game sound files. Windows only.
+    pub fn hardLink(allocator: std.mem.Allocator, existing_path: []const u8, new_path: []const u8) !void {
+        return @import("core/fs.zig").hardLinkPath(allocator, existing_path, new_path);
+    }
+
     /// Starts applying the `.ziff` at `delta_path` to `directory` and stops it, as Ctrl+C
     /// would, once its first file is written: an update stopped part-way, which `applyDelta`
     /// with the same `.ziff` finishes.
     pub fn stopUpdatePartWay(allocator: std.mem.Allocator, io: std.Io, delta_path: []const u8, directory: []const u8) !void {
         const fs = @import("core/fs.zig");
-        const inplace = @import("apply/inplace.zig");
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         var install = try std.Io.Dir.cwd().openDir(io, directory, .{ .access_sub_paths = true, .iterate = true });
@@ -657,6 +751,119 @@ test "an update stopped part-way is unfinished until the same .ziff finishes it"
     try applyDelta(allocator, io, .{ .delta_path = ziff_path, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
     try std.testing.expect(!try unfinishedUpdate(io, game));
     try std.testing.expectEqualStrings("CNBetaWin3.3.4", (try detectIdentity(allocator, io, game)).?.version);
+}
+
+/// `count` copies of `line`: a file whose content a changed version can reuse.
+fn repeated(allocator: std.mem.Allocator, line: []const u8, count: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    for (0..count) |_| try out.writer.writeAll(line);
+    return out.toOwnedSlice();
+}
+
+fn findCant(found: ZiffCheck, path: []const u8) ?ZiffCant {
+    for (found.cant) |cant| if (std.mem.eql(u8, cant.path, path)) return cant;
+    return null;
+}
+
+test "checkZiff lists what can't be produced and changes nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const crash_old = try repeated(allocator, "crash handler 3.3.4 build\n", 600);
+    const voice_old = try repeated(allocator, "voice bank 3.3.4\n", 600);
+    const fine_old = try repeated(allocator, "game data 3.3.4\n", 600);
+    const voice = "Game_Data/StreamingAssets/Audio/Windows/Full/Cn/voice.pck";
+    const ziff_path = try std.fs.path.join(allocator, &.{ root, "update.ziff" });
+    try testing.writeDelta(allocator, io, ziff_path, .{ .source_version = "1", .target_version = "2", .files = &.{
+        .{ .path = "UnityCrashHandler64.exe", .old = crash_old, .new = try std.mem.concat(allocator, u8, &.{ crash_old, "v2" }) },
+        .{ .path = voice, .old = voice_old, .new = try std.mem.concat(allocator, u8, &.{ voice_old, "v2" }) },
+        .{ .path = "made_from_crash.bin", .old = null, .new = try std.mem.concat(allocator, u8, &.{ crash_old, "x" }) },
+        .{ .path = "fine.bin", .old = fine_old, .new = try std.mem.concat(allocator, u8, &.{ fine_old, "v2" }) },
+    } });
+    // The game: no crash handler, a voice file shorter than the update's source, the rest as expected.
+    try tmp.dir.createDirPath(io, "game/Game_Data/StreamingAssets/Audio/Windows/Full/Cn");
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/" ++ voice, .data = voice_old[0 .. voice_old.len / 2] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/fine.bin", .data = fine_old });
+    const game = try std.fs.path.join(allocator, &.{ root, "game" });
+
+    const found = try checkZiff(allocator, io, .{ .delta_path = ziff_path, .directory_path = game });
+    try std.testing.expectEqual(@as(usize, 3), found.cant.len);
+    const crash = findCant(found, "UnityCrashHandler64.exe").?;
+    try std.testing.expectEqual(ZiffCantReason.missing, crash.reason);
+    try std.testing.expectEqualStrings("UnityCrashHandler64.exe", crash.from);
+    const short = findCant(found, voice).?;
+    try std.testing.expectEqual(ZiffCantReason.different_version, short.reason);
+    try std.testing.expectEqualStrings(voice, short.from);
+    const made = findCant(found, "made_from_crash.bin").?;
+    try std.testing.expectEqual(ZiffCantReason.depends_on, made.reason);
+    try std.testing.expectEqualStrings("UnityCrashHandler64.exe", made.from);
+    try std.testing.expectEqual(@as(usize, 0), found.shared.len);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/.zift-work", .{}));
+    try std.testing.expectEqualStrings(fine_old, try tmp.dir.readFileAlloc(io, "game/fine.bin", allocator, .unlimited));
+}
+
+test "checkZiff returns shared targets with their size, unless they can't be produced" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const s_old = try repeated(allocator, "shared sound 3.3.4\n", 600);
+    const t_old = try repeated(allocator, "short shared sound 3.3.4\n", 600);
+    const ziff_path = try std.fs.path.join(allocator, &.{ root, "update.ziff" });
+    try testing.writeDelta(allocator, io, ziff_path, .{ .source_version = "1", .target_version = "2", .files = &.{
+        .{ .path = "s.pck", .old = s_old, .new = try std.mem.concat(allocator, u8, &.{ s_old, "v2" }) },
+        .{ .path = "t.pck", .old = t_old, .new = try std.mem.concat(allocator, u8, &.{ t_old, "v2" }) },
+    } });
+    try tmp.dir.createDirPath(io, "game");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/s.pck", .data = s_old });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/t.pck", .data = t_old[0 .. t_old.len / 2] });
+    try testing.hardLink(allocator, try std.fs.path.join(allocator, &.{ root, "outside", "s.pck" }), try std.fs.path.join(allocator, &.{ root, "game", "s.pck" }));
+    try testing.hardLink(allocator, try std.fs.path.join(allocator, &.{ root, "outside", "t.pck" }), try std.fs.path.join(allocator, &.{ root, "game", "t.pck" }));
+    const game = try std.fs.path.join(allocator, &.{ root, "game" });
+
+    const found = try checkZiff(allocator, io, .{ .delta_path = ziff_path, .directory_path = game });
+    try std.testing.expectEqual(@as(usize, 1), found.shared.len);
+    try std.testing.expectEqualStrings("s.pck", found.shared[0].path);
+    try std.testing.expectEqual(@as(u64, s_old.len), found.shared[0].size);
+    try std.testing.expectEqual(@as(u64, s_old.len), found.shared_bytes);
+    try std.testing.expectEqual(@as(usize, 1), found.cant.len);
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(found, "t.pck").?.reason);
+}
+
+test "checkZiff skips targets already final in a stopped update" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    // `a` shrinks: once rewritten, a size check would take it for an older version.
+    const a_old = try repeated(allocator, "file a, version one\n", 800);
+    const b_old = try repeated(allocator, "file b, version one\n", 800);
+    const ziff_path = try std.fs.path.join(allocator, &.{ root, "update.ziff" });
+    try testing.writeDelta(allocator, io, ziff_path, .{ .source_version = "1", .target_version = "2", .files = &.{
+        .{ .path = "a", .old = a_old, .new = try std.mem.concat(allocator, u8, &.{ a_old[0 .. a_old.len / 2], "v2" }) },
+        .{ .path = "b", .old = b_old, .new = try std.mem.concat(allocator, u8, &.{ b_old, "v2" }) },
+    } });
+    try tmp.dir.createDirPath(io, "game");
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/a", .data = a_old });
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/b", .data = b_old });
+    const game = try std.fs.path.join(allocator, &.{ root, "game" });
+    try testing.stopUpdatePartWay(allocator, io, ziff_path, game);
+    try std.testing.expect(try unfinishedUpdate(io, game));
+
+    const found = try checkZiff(allocator, io, .{ .delta_path = ziff_path, .directory_path = game });
+    try std.testing.expectEqual(@as(usize, 0), found.cant.len);
+    try std.testing.expectEqual(@as(usize, 0), found.shared.len);
 }
 
 test "a stopped .ziff update still reads as .ziff" {
