@@ -238,6 +238,9 @@ const Context = struct {
     verified_targets: []bool,
     unavailable_files: []bool,
     blocked_units: []bool,
+    /// Units finished in this run, or found already final when resuming. `state.next` moves over
+    /// every finished unit in a row, so units finished out of order count once the gap closes.
+    finished_units: []bool,
     preserved_live: u64 = 0,
     release_cursor: usize = 0,
     dirty_directories: std.StringHashMapUnmanaged(void) = .empty,
@@ -884,12 +887,28 @@ const Context = struct {
                 try c.event("output-name-synced");
             }
         }
-        if (c.state.next == index) c.state.next = index + 1;
+        c.finishedUnit(index);
         c.stats.units_decoded += 1;
         if (c.options.progress) |progress| progress.complete(target.size, 1);
     }
-    fn finishUnit(c: *Context) !void {
-        const boundary = c.state.next % c.options.checkpoint_units == 0 or c.state.next == c.directory.units.len;
+    /// Marks unit `index` finished and moves `state.next` over every finished unit in a row.
+    fn finishedUnit(c: *Context, index: usize) void {
+        c.finished_units[index] = true;
+        while (c.state.next < c.directory.units.len and c.finished_units[@intCast(c.state.next)]) c.state.next += 1;
+    }
+    /// Whether unit `index`'s target already holds its final content, from an earlier attempt
+    /// at this update. A shared target (more than one link) is never taken as final here.
+    fn finalAlready(c: *Context, index: usize) !bool {
+        return c.recoveryHashMatches(c.directory.units[index].target) catch |err| switch (err) {
+            error.UnsafeTargetHardlink => false,
+            else => |e| return e,
+        };
+    }
+    /// After `state.next` moved on from `before`: checkpoints at each `checkpoint_units` boundary
+    /// it passed, and releases preserved sources no longer needed.
+    fn finishUnit(c: *Context, before: u64) !void {
+        const k = c.options.checkpoint_units;
+        const boundary = c.state.next / k != before / k or c.state.next == c.directory.units.len;
         if (c.options.batch_directory_sync) {
             if (boundary) {
                 try c.checkpoint();
@@ -1310,6 +1329,7 @@ test "final verification hashes independent directories with bounded workers" {
         .verified_targets = &verified,
         .unavailable_files = &.{},
         .blocked_units = &.{},
+        .finished_units = &.{},
     };
     const groups = [_]VerifyGroup{
         .{ .first = 0, .count = 1, .representative_path = files[0].path, .planned_bytes = a_bytes.len },
@@ -1391,6 +1411,133 @@ test "failed in-place unit retains later source writers while independent units 
     try std.testing.expectEqualStrings(new_a, try root.readFileAlloc(io, "a", a, .unlimited));
     try std.testing.expectEqualStrings(new_b, try root.readFileAlloc(io, "b", a, .unlimited));
     try std.testing.expect((try decodeState(try root.readFileAlloc(io, ".zift-work/state", a, .unlimited))).complete);
+}
+
+/// Test helper: a `.ziff` at `<root>/delta.ziff` made from `<root>/source` to `<root>/target`,
+/// where each name in `names` exists in both and changes, so its unit reads its old content.
+fn buildChangedDelta(a: std.mem.Allocator, io: std.Io, root_path: []const u8, names: []const []const u8) !void {
+    const source_path = try std.fs.path.join(a, &.{ root_path, "source" });
+    const target_path = try std.fs.path.join(a, &.{ root_path, "target" });
+    var old = try tree.inventory(a, io, source_path, null, null);
+    var new = try tree.inventory(a, io, target_path, null, null);
+    const changes = try a.alloc(@import("../plan.zig").Change, names.len);
+    const groups = try a.alloc(@import("../plan.zig").Group, names.len);
+    for (changes, groups, 0..) |*change, *group, i| {
+        change.* = .{ .source = @intCast(i), .target = @intCast(i) };
+        const one = try a.alloc(u32, 1);
+        one[0] = @intCast(i);
+        group.* = .{ .source = one, .target = one };
+    }
+    var prepared = try ziff_plan.build(a, io, &old, &new, .{ .changed = changes, .added = &.{}, .removed = &.{}, .groups = groups }, null, "old", "new");
+    defer prepared.deinit();
+    const package_path = try std.fs.path.join(a, &.{ root_path, "delta.ziff" });
+    _ = try ziff_create.create(a, io, &prepared.header, &prepared.directory, .{ .source_root = source_path, .target_root = target_path, .source_manifest = prepared.source_manifest, .container_path = package_path }, .{ .target_observations = &new });
+}
+
+test "a resumed apply doesn't rerun a unit whose target is already final" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "source", .default_dir);
+    try tmp.dir.createDir(io, "target", .default_dir);
+    const names = [_][]const u8{ "a", "b", "c" };
+    for (names) |name| {
+        const line = try std.fmt.allocPrint(a, "old content of {s}\n", .{name});
+        var old: std.Io.Writer.Allocating = .init(a);
+        for (0..512) |_| try old.writer.writeAll(line);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "source/{s}", .{name}), .data = old.written() });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "target/{s}", .{name}), .data = try std.mem.concat(a, u8, &.{ old.written(), "new tail" }) });
+    }
+    const root_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try buildChangedDelta(a, io, root_path, &names);
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+    // The first unit fails before anything is written to its file; the other two finish.
+    const Fault = struct {
+        fired: bool = false,
+        fn event(raw: ?*anyopaque, name: []const u8, _: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!self.fired and std.mem.eql(u8, name, "output-opened")) {
+                self.fired = true;
+                return error.AccessDenied;
+            }
+        }
+    };
+    var fault: Fault = .{};
+    const partial = try run(a, io, package, &opened, root, .{ .event = Fault.event, .event_context = &fault });
+    try std.testing.expect(partial.errors != 0);
+    try std.testing.expectEqual(@as(u64, 2), partial.units_decoded);
+    try std.testing.expectEqual(@as(u64, 0), (try decodeState(try root.readFileAlloc(io, ".zift-work/state", a, .unlimited))).next);
+
+    const retry = try run(a, io, package, &opened, root, .{ .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), retry.errors);
+    try std.testing.expectEqual(@as(u64, 1), retry.units_decoded);
+    for (names) |name| {
+        const expected = try tmp.dir.readFileAlloc(io, try std.fmt.allocPrint(a, "target/{s}", .{name}), a, .unlimited);
+        try std.testing.expectEqualStrings(expected, try root.readFileAlloc(io, name, a, .unlimited));
+    }
+    try std.testing.expect((try decodeState(try root.readFileAlloc(io, ".zift-work/state", a, .unlimited))).complete);
+}
+
+test "a rerun reads another file's old content correctly after an earlier attempt rewrote that file" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "source", .default_dir);
+    try tmp.dir.createDir(io, "target", .default_dir);
+    var old_b: std.Io.Writer.Allocating = .init(a);
+    for (0..1024) |_| try old_b.writer.writeAll("original beta!");
+    var new_b: std.Io.Writer.Allocating = .init(a);
+    for (0..512) |_| try new_b.writer.writeAll("completely different beta content");
+    const new_d = try std.mem.concat(a, u8, &.{ old_b.written(), "new tail" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "source/b", .data = old_b.written() });
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/b", .data = new_b.written() });
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/d", .data = new_d });
+    const root_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const source_path = try std.fs.path.join(a, &.{ root_path, "source" });
+    const target_path = try std.fs.path.join(a, &.{ root_path, "target" });
+    var old = try tree.inventory(a, io, source_path, null, null);
+    var new = try tree.inventory(a, io, target_path, null, null);
+    var changes = [_]@import("../plan.zig").Change{.{ .source = 0, .target = 0 }};
+    var added = [_]u32{1};
+    var groups = [_]@import("../plan.zig").Group{.{ .source = &.{0}, .target = &.{ 0, 1 } }};
+    var prepared = try ziff_plan.build(a, io, &old, &new, .{ .changed = &changes, .added = &added, .removed = &.{}, .groups = &groups }, null, "old", "new");
+    defer prepared.deinit();
+    const package_path = try std.fs.path.join(a, &.{ root_path, "delta.ziff" });
+    _ = try ziff_create.create(a, io, &prepared.header, &prepared.directory, .{ .source_root = source_path, .target_root = target_path, .source_manifest = prepared.source_manifest, .container_path = package_path }, .{ .target_observations = &new });
+    var package = try fs.openRead(io, tmp.dir, "delta.ziff");
+    defer package.close(io);
+    var opened = try ziff_file.openFile(a, io, package);
+    defer opened.deinit();
+    var root = try tmp.dir.openDir(io, "source", .{ .iterate = true, .access_sub_paths = true });
+    defer root.close(io);
+    // Whichever unit comes second fails before writing: with `d` second, `b` is rewritten first.
+    const Fault = struct {
+        seen: usize = 0,
+        fn event(raw: ?*anyopaque, name: []const u8, _: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!std.mem.eql(u8, name, "output-opened")) return;
+            self.seen += 1;
+            if (self.seen == 2) return error.AccessDenied;
+        }
+    };
+    var fault: Fault = .{};
+    const partial = try run(a, io, package, &opened, root, .{ .event = Fault.event, .event_context = &fault });
+    try std.testing.expect(partial.errors != 0);
+    const retry = try run(a, io, package, &opened, root, .{ .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), retry.errors);
+    try std.testing.expectEqualStrings(new_b.written(), try root.readFileAlloc(io, "b", a, .unlimited));
+    try std.testing.expectEqualStrings(new_d, try root.readFileAlloc(io, "d", a, .unlimited));
 }
 
 test "deferred full units finalize their identities and apply in place" {
@@ -1906,7 +2053,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
     @memset(unavailable_files, false);
     const blocked_units = try a.alloc(bool, opened.directory.units.len);
     @memset(blocked_units, false);
-    var context: Context = .{ .a = a, .io = io, .root = root, .work = work, .package = package, .directory = opened.directory, .recipes = recipes, .plan = plan, .state = .{ .package = package_id, .units = opened.directory.units.len, .files = opened.directory.files.len }, .options = options, .cache = try Cache.init(a, plan.files.len, handleCapacity(options.source_handle_capacity)), .buffer = try a.alloc(u8, options.buffer_bytes), .write_buffer = try a.alloc(u8, options.write_buffer_bytes), .patch_buffer = try a.alloc(u8, options.patch_buffer_bytes), .verification_buffer = if (options.verify_finished) try a.alloc(u8, options.buffer_bytes) else &.{}, .verified_targets = verified_targets, .unavailable_files = unavailable_files, .blocked_units = blocked_units };
+    const finished_units = try a.alloc(bool, opened.directory.units.len);
+    @memset(finished_units, false);
+    var context: Context = .{ .a = a, .io = io, .root = root, .work = work, .package = package, .directory = opened.directory, .recipes = recipes, .plan = plan, .state = .{ .package = package_id, .units = opened.directory.units.len, .files = opened.directory.files.len }, .options = options, .cache = try Cache.init(a, plan.files.len, handleCapacity(options.source_handle_capacity)), .buffer = try a.alloc(u8, options.buffer_bytes), .write_buffer = try a.alloc(u8, options.write_buffer_bytes), .patch_buffer = try a.alloc(u8, options.patch_buffer_bytes), .verification_buffer = if (options.verify_finished) try a.alloc(u8, options.buffer_bytes) else &.{}, .verified_targets = verified_targets, .unavailable_files = unavailable_files, .blocked_units = blocked_units, .finished_units = finished_units };
     defer context.cache.deinit(io);
     context.stats.source_handle_limit = context.cache.slots.len;
     const previous: ?State = blk: {
@@ -1992,6 +2141,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
     for (first..opened.directory.units.len) |index| {
         try interrupt.check();
         const target_index = opened.directory.units[index].target;
+        const before = context.state.next;
+        // An earlier attempt may have finished units past `next` (errors don't stop the loop):
+        // those aren't run again. Its preserved sources stay until `next` passes their last use.
+        if (context.stats.resumed and try context.finalAlready(index)) {
+            context.finishedUnit(index);
+            context.stats.units_recovered += 1;
+            try context.event("finished-output-recovered");
+            if (context.state.next > before) try context.finishUnit(before);
+            continue;
+        }
         if (!context.unavailable_files[target_index]) context.prepare(target_index) catch |err| {
             try context.issue(target_index, "Preserving source", err);
             context.unavailable_files[target_index] = true;
@@ -2007,7 +2166,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
             context.retainFailedDependencies(index);
             continue;
         };
-        if (context.state.next == index + 1) try context.finishUnit();
+        if (context.state.next > before) try context.finishUnit(before);
     }
     try context.checkpoint();
     try context.syncDir(work);
