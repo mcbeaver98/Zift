@@ -376,16 +376,20 @@ pub const testing = struct {
         var added: std.ArrayList(u32) = .empty;
         for (delta.files) |file| {
             const target = new.findIndex(file.path) orelse return error.DeltaFileMissing;
-            if (file.old != null)
-                try changed.append(a, .{ .source = old.findIndex(file.path) orelse return error.DeltaFileMissing, .target = target })
-            else
-                try added.append(a, target);
+            // A file whose old and new content are the same is kept, as Zift's own creation does.
+            if (file.old) |before| {
+                if (std.mem.eql(u8, before, file.new)) {
+                    // its fingerprint, as creation's own comparison would have found it
+                    new.files[target].digest = @import("core/ids.zig").Digest.of(file.new);
+                } else try changed.append(a, .{ .source = old.findIndex(file.path) orelse return error.DeltaFileMissing, .target = target });
+            } else try added.append(a, target);
         }
         const sources = try a.alloc(u32, old.files.len);
         for (sources, 0..) |*index, i| index.* = @intCast(i);
-        const targets = try a.alloc(u32, new.files.len);
-        for (targets, 0..) |*index, i| index.* = @intCast(i);
-        var groups = [_]plan.Group{.{ .source = sources, .target = targets }};
+        var targets: std.ArrayList(u32) = .empty;
+        for (changed.items) |change| try targets.append(a, change.target);
+        try targets.appendSlice(a, added.items);
+        var groups = [_]plan.Group{.{ .source = sources, .target = targets.items }};
         var prepared = try ziff_plan.build(a, io, &old, &new, .{ .changed = changed.items, .added = added.items, .removed = &.{}, .groups = &groups }, delta.software, delta.source_version, delta.target_version);
         defer prepared.deinit();
         _ = try ziff_create.create(a, io, &prepared.header, &prepared.directory, .{ .source_root = old_path, .target_root = new_path, .source_manifest = prepared.source_manifest, .container_path = path }, .{ .target_observations = &new });
@@ -838,32 +842,278 @@ test "checkZiff returns shared targets with their size, unless they can't be pro
     try std.testing.expectEqual(ZiffCantReason.different_version, findCant(found, "t.pck").?.reason);
 }
 
-test "checkZiff skips targets already final in a stopped update" {
+/// Test fixture: a game folder and a `.ziff` in a tmp folder, applied with the in-place apply
+/// directly so a test can stop or fail it on purpose.
+extern "kernel32" fn SetFileAttributesW(name: [*:0]const u16, attributes: u32) callconv(.winapi) std.os.windows.BOOL;
+
+/// Windows only: sets or clears a file's read-only attribute.
+fn setReadOnly(a: std.mem.Allocator, path: []const u8, on: bool) !void {
+    if (comptime @import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const wide = try std.unicode.wtf8ToWtf16LeAllocZ(a, path);
+    // FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_NORMAL
+    if (SetFileAttributesW(wide, if (on) 0x1 else 0x80) == .FALSE) return error.Unexpected;
+}
+
+const Scene = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    tmp: *std.testing.TmpDir,
+    root: []const u8,
+    package: std.Io.File = undefined,
+    opened: ziff_file.Opened = undefined,
+    install: std.Io.Dir = undefined,
+
+    fn init(a: std.mem.Allocator, tmp: *std.testing.TmpDir) !Scene {
+        return .{ .a = a, .io = std.testing.io, .tmp = tmp, .root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path }) };
+    }
+    fn path(s: Scene, name: []const u8) ![]const u8 {
+        return std.fs.path.join(s.a, &.{ s.root, name });
+    }
+    fn put(s: Scene, name: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(name)) |parent| try s.tmp.dir.createDirPath(s.io, parent);
+        try s.tmp.dir.writeFile(s.io, .{ .sub_path = name, .data = data });
+    }
+    fn read(s: Scene, name: []const u8) ![]const u8 {
+        return s.tmp.dir.readFileAlloc(s.io, name, s.a, .unlimited);
+    }
+    /// Writes the `.ziff` and opens it and the game folder.
+    fn delta(s: *Scene, files: []const testing.Changed) !void {
+        try testing.writeDelta(s.a, s.io, try s.path("update.ziff"), .{ .source_version = "1", .target_version = "2", .files = files });
+        try s.tmp.dir.createDirPath(s.io, "game");
+        s.package = try @import("core/fs.zig").openReadContentAuthority(s.io, s.tmp.dir, "update.ziff");
+        s.opened = try ziff_file.openFile(s.a, s.io, s.package);
+        s.install = try s.tmp.dir.openDir(s.io, "game", .{ .access_sub_paths = true, .iterate = true });
+    }
+    fn close(s: *Scene) void {
+        s.install.close(s.io);
+        s.opened.deinit();
+        s.package.close(s.io);
+    }
+    fn apply(s: *Scene, options: inplace.Options) !inplace.Stats {
+        return inplace.run(s.a, s.io, s.package, &s.opened, s.install, options);
+    }
+    fn check(s: Scene) !ZiffCheck {
+        return checkZiff(s.a, s.io, .{ .delta_path = try s.path("update.ziff"), .directory_path = try s.path("game") });
+    }
+};
+
+/// `len` pseudo-random bytes from `seed`: content no other test file shares.
+fn noise(allocator: std.mem.Allocator, seed: u64, len: usize) ![]u8 {
+    const bytes = try allocator.alloc(u8, len);
+    var prng = std.Random.DefaultPrng.init(seed);
+    prng.random().bytes(bytes);
+    return bytes;
+}
+
+/// Fails the `n`th file the apply opens for writing, before anything is written to it.
+const FailNth = struct {
+    n: usize,
+    seen: usize = 0,
+    fn event(raw: ?*anyopaque, name: []const u8, _: u64) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (!std.mem.eql(u8, name, "output-opened")) return;
+        self.seen += 1;
+        if (self.seen == self.n) return error.AccessDenied;
+    }
+};
+
+test "the owner's case: a stopped update with errors, finished and shrunk files after them, then check and apply" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const allocator = arena.allocator();
-    const io = std.testing.io;
+    const a = arena.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    // `a` shrinks: once rewritten, a size check would take it for an older version.
-    const a_old = try repeated(allocator, "file a, version one\n", 800);
-    const b_old = try repeated(allocator, "file b, version one\n", 800);
-    const ziff_path = try std.fs.path.join(allocator, &.{ root, "update.ziff" });
-    try testing.writeDelta(allocator, io, ziff_path, .{ .source_version = "1", .target_version = "2", .files = &.{
-        .{ .path = "a", .old = a_old, .new = try std.mem.concat(allocator, u8, &.{ a_old[0 .. a_old.len / 2], "v2" }) },
-        .{ .path = "b", .old = b_old, .new = try std.mem.concat(allocator, u8, &.{ b_old, "v2" }) },
-    } });
-    try tmp.dir.createDirPath(io, "game");
-    try tmp.dir.writeFile(io, .{ .sub_path = "game/a", .data = a_old });
-    try tmp.dir.writeFile(io, .{ .sub_path = "game/b", .data = b_old });
-    const game = try std.fs.path.join(allocator, &.{ root, "game" });
-    try testing.stopUpdatePartWay(allocator, io, ziff_path, game);
-    try std.testing.expect(try unfinishedUpdate(io, game));
+    var s = try Scene.init(a, &tmp);
+    // Random content, so each file can only be made from its own old version.
+    const crash_old = try noise(a, 1, 12000);
+    const shared_old = try noise(a, 2, 12000);
+    const shrink_old = try noise(a, 3, 12000);
+    const voice_old = try noise(a, 4, 12000);
+    const fine_old = try noise(a, 5, 12000);
+    const shrink_new = try std.mem.concat(a, u8, &.{ "v2:", shrink_old[shrink_old.len / 2 ..] });
+    const fine_new = try std.mem.concat(a, u8, &.{ fine_old, "v2" });
+    try s.delta(&.{
+        .{ .path = "Audio/a_crash.exe", .old = crash_old, .new = try std.mem.concat(a, u8, &.{ crash_old, "v2" }) },
+        .{ .path = "Audio/b_shared.pck", .old = shared_old, .new = try std.mem.concat(a, u8, &.{ shared_old, "v2" }) },
+        .{ .path = "Audio/c_shrink.bin", .old = shrink_old, .new = shrink_new },
+        .{ .path = "Audio/d_voice.pck", .old = voice_old, .new = try std.mem.concat(a, u8, &.{ voice_old, "v2" }) },
+        .{ .path = "Audio/e_fine.bin", .old = fine_old, .new = fine_new },
+    });
+    defer s.close();
+    try s.put("outside/b_shared.pck", shared_old);
+    try s.tmp.dir.createDirPath(s.io, "game/Audio");
+    try testing.hardLink(a, try s.path("outside/b_shared.pck"), try s.path("game/Audio/b_shared.pck"));
+    try s.put("game/Audio/c_shrink.bin", shrink_old);
+    try s.put("game/Audio/d_voice.pck", voice_old[0 .. voice_old.len / 2]);
+    try s.put("game/Audio/e_fine.bin", fine_old);
+    // Two runs as the old Zift did them: errors, so `next` stays at the first file.
+    try std.testing.expect((try s.apply(.{ .verify_finished = true })).errors != 0);
+    try std.testing.expect((try s.apply(.{ .verify_finished = true })).errors != 0);
+    try std.testing.expectEqualStrings(shrink_new, try s.read("game/Audio/c_shrink.bin"));
 
-    const found = try checkZiff(allocator, io, .{ .delta_path = ziff_path, .directory_path = game });
+    const found = try s.check();
+    try std.testing.expectEqual(@as(usize, 2), found.cant.len);
+    try std.testing.expectEqual(ZiffCantReason.missing, findCant(found, "Audio/a_crash.exe").?.reason);
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(found, "Audio/d_voice.pck").?.reason);
+    try std.testing.expectEqual(@as(usize, 1), found.shared.len);
+    try std.testing.expectEqualStrings("Audio/b_shared.pck", found.shared[0].path);
+
+    const finished = try s.apply(.{ .verify_finished = true, .copy_shared = true, .leave = &.{ "Audio/a_crash.exe", "Audio/d_voice.pck" } });
+    try std.testing.expectEqual(@as(u64, 0), finished.errors);
+    try std.testing.expect(!try unfinishedUpdate(s.io, try s.path("game")));
+    try std.testing.expectEqualStrings(shared_old, try s.read("outside/b_shared.pck"));
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ shared_old, "v2" }), try s.read("game/Audio/b_shared.pck"));
+    try std.testing.expectEqualStrings(shrink_new, try s.read("game/Audio/c_shrink.bin"));
+    try std.testing.expectEqualStrings(fine_new, try s.read("game/Audio/e_fine.bin"));
+}
+
+test "a finished target that gained a second name isn't redone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Scene.init(a, &tmp);
+    const f_old = try repeated(a, "file f, version one\n", 800);
+    const t_old = try repeated(a, "file t, version one\n", 800);
+    const x_old = try repeated(a, "file x, version one\n", 800);
+    const f_new = try repeated(a, "F REWRITTEN, other!\n", 800);
+    const t_new = try std.mem.concat(a, u8, &.{ f_old, t_old });
+    try s.delta(&.{
+        .{ .path = "a_fail", .old = x_old, .new = try std.mem.concat(a, u8, &.{ x_old, "v2" }) },
+        .{ .path = "b_t", .old = t_old, .new = t_new },
+        .{ .path = "c_f", .old = f_old, .new = f_new },
+    });
+    defer s.close();
+    try s.put("game/a_fail", x_old);
+    try s.put("game/b_t", t_old);
+    try s.put("game/c_f", f_old);
+    var fault: FailNth = .{ .n = 1 };
+    try std.testing.expect((try s.apply(.{ .event = FailNth.event, .event_context = &fault })).errors != 0);
+    try std.testing.expectEqualStrings(t_new, try s.read("game/b_t"));
+    // Another program gives the finished file a second name, as LiveAudio's setup does.
+    try s.tmp.dir.createDirPath(s.io, "outside");
+    try testing.hardLink(a, try s.path("game/b_t"), try s.path("outside/b_t"));
+
+    const found = try s.check();
     try std.testing.expectEqual(@as(usize, 0), found.cant.len);
     try std.testing.expectEqual(@as(usize, 0), found.shared.len);
+    const resumed = try s.apply(.{ .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), resumed.errors);
+    try std.testing.expectEqualStrings(t_new, try s.read("game/b_t"));
+    try std.testing.expectEqualStrings(f_new, try s.read("game/c_f"));
+}
+
+test "a resumed update can leave a file another file is made from" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Scene.init(a, &tmp);
+    const l_old = try repeated(a, "left file, version one, line\n", 600);
+    const x_new = try std.mem.concat(a, u8, &.{ l_old[0 .. l_old.len / 2], "reader tail" });
+    try s.delta(&.{
+        .{ .path = "a_left", .old = l_old, .new = try std.mem.concat(a, u8, &.{ "A COMPLETELY NEW HEADER THAT REPLACES THE START\n", l_old[l_old.len / 2 ..] }) },
+        .{ .path = "b_reader", .old = null, .new = x_new },
+    });
+    defer s.close();
+    try s.put("game/a_left", l_old);
+    // Stopped as soon as the work folder is ready: resumable, nothing written.
+    const Stop = struct {
+        fn event(_: ?*anyopaque, name: []const u8, _: u64) !void {
+            if (std.mem.eql(u8, name, "workspace-ready")) interrupt.request();
+        }
+    };
+    defer interrupt.reset();
+    try std.testing.expectError(error.Interrupted, s.apply(.{ .event = Stop.event }));
+    interrupt.reset();
+    const resumed = try s.apply(.{ .leave = &.{"a_left"}, .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), resumed.errors);
+    try std.testing.expectEqualStrings(l_old, try s.read("game/a_left"));
+    try std.testing.expectEqualStrings(x_new, try s.read("game/b_reader"));
+}
+
+test "the check doesn't list a file made from a finished file's kept content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Scene.init(a, &tmp);
+    const f_old = try repeated(a, "file f, version one\n", 800);
+    const b_new = try std.mem.concat(a, u8, &.{ f_old, "x" });
+    try s.delta(&.{
+        .{ .path = "a_file", .old = f_old, .new = try std.mem.concat(a, u8, &.{ f_old, "v2" }) },
+        .{ .path = "b_made_from_a", .old = null, .new = b_new },
+    });
+    defer s.close();
+    try s.put("game/a_file", f_old);
+    var fault: FailNth = .{ .n = 2 };
+    try std.testing.expect((try s.apply(.{ .event = FailNth.event, .event_context = &fault })).errors != 0);
+
+    try std.testing.expectEqual(@as(usize, 0), (try s.check()).cant.len);
+    try std.testing.expectEqual(@as(u64, 0), (try s.apply(.{ .verify_finished = true })).errors);
+    try std.testing.expectEqualStrings(b_new, try s.read("game/b_made_from_a"));
+}
+
+test "the check lists unchanged files that are missing or another size, and leave accepts them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Scene.init(a, &tmp);
+    const g_old = try repeated(a, "changed file v1\n", 600);
+    const kept = try repeated(a, "kept file\n", 600);
+    const sized = try repeated(a, "kept, other size\n", 600);
+    try s.delta(&.{
+        .{ .path = "g", .old = g_old, .new = try std.mem.concat(a, u8, &.{ g_old, "v2" }) },
+        .{ .path = "kept", .old = kept, .new = kept },
+        .{ .path = "sized", .old = sized, .new = sized },
+    });
+    defer s.close();
+    try s.put("game/g", g_old);
+    try s.put("game/sized", sized[0 .. sized.len / 2]);
+    for (s.opened.directory.ops) |op| {
+        if (!std.mem.eql(u8, s.opened.directory.files[op.target].path, "g")) try std.testing.expectEqual(ziff.OpKind.keep, op.kind);
+    }
+
+    const found = try s.check();
+    try std.testing.expectEqual(@as(usize, 2), found.cant.len);
+    try std.testing.expectEqual(ZiffCantReason.missing, findCant(found, "kept").?.reason);
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(found, "sized").?.reason);
+    const stats = try s.apply(.{ .leave = &.{ "kept", "sized" }, .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), stats.errors);
+    try std.testing.expect(!try unfinishedUpdate(s.io, try s.path("game")));
+}
+
+test "a finished file that can't be opened for writing doesn't stop a resumed update" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Scene.init(a, &tmp);
+    const x_old = try repeated(a, "file x, version one\n", 800);
+    const r_old = try repeated(a, "file r, version one\n", 800);
+    const r_new = try std.mem.concat(a, u8, &.{ r_old, "v2" });
+    try s.delta(&.{
+        .{ .path = "a_fail", .old = x_old, .new = try std.mem.concat(a, u8, &.{ x_old, "v2" }) },
+        .{ .path = "b_read_only", .old = r_old, .new = r_new },
+    });
+    defer s.close();
+    try s.put("game/a_fail", x_old);
+    try s.put("game/b_read_only", r_old);
+    var fault: FailNth = .{ .n = 1 };
+    try std.testing.expect((try s.apply(.{ .event = FailNth.event, .event_context = &fault })).errors != 0);
+    // The finished file is made read-only, as the game's own voice files are.
+    const read_only = try s.path("game/b_read_only");
+    try setReadOnly(a, read_only, true);
+    defer setReadOnly(a, read_only, false) catch {};
+    const resumed = try s.apply(.{ .verify_finished = true });
+    try std.testing.expectEqual(@as(u64, 0), resumed.errors);
+    try std.testing.expectEqualStrings(r_new, try s.read("game/b_read_only"));
 }
 
 test "a stopped .ziff update still reads as .ziff" {

@@ -758,48 +758,51 @@ const Context = struct {
             if (overwritten and r_index < info.save.len and cursor >= info.save[r_index].range.end()) r_index += 1;
         }
     }
-    fn recoveryHashMatches(c: *Context, index: usize) !bool {
-        const expected = c.directory.files[index];
-        var parent = fs.openParentBeneath(c.io, c.root, expected.path) catch |err| switch (err) {
-            error.FileNotFound, error.PathAncestorNotDirectory => return false,
-            else => return err,
-        };
-        defer parent.close(c.io);
-        // windows: write access required for recovery flush
-        var file = fs.openExisting(c.io, parent.dir, parent.basename, .read_write) catch |err| switch (err) {
-            error.FileNotFound, error.IsDir, error.NotDir => return false,
-            else => return err,
+    /// Whether unit `index`'s target already holds its final content, from an earlier attempt at
+    /// this update: its size and hash, read only, whatever its number of names (a second name
+    /// for finished content needs no writing). A target that can't be read counts as not
+    /// finished, so its unit reports its own problem. A match is synced where the file can be
+    /// opened for writing (matching bytes != durable bytes); a read-only one is taken as it is.
+    fn finalAlready(c: *Context, index: usize) !bool {
+        const expected = c.directory.files[c.directory.units[index].target];
+        var file = fs.openReadBeneath(c.io, c.root, expected.path) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return false,
         };
         defer file.close(c.io);
-        const stat = try file.stat(c.io);
+        const stat = file.stat(c.io) catch return false;
         if (stat.kind != .file or stat.size != expected.size) return false;
-        // A shared target isn't the update's output yet: with `copy_shared` it's copied and written.
-        if (stat.nlink != 1) return if (c.options.copy_shared) false else error.UnsafeTargetHardlink;
         if (c.options.progress) |progress| progress.phase("Recovering", expected.size, 0);
-        const hashed = try hashOpenExpected(
-            c.io,
-            file,
-            expected,
-            c.buffer,
-            c.options.progress,
-        );
+        const hashed = hashOpenExpected(c.io, file, expected, c.buffer, c.options.progress) catch |err| switch (err) {
+            error.Canceled, error.InvalidInplaceOptions => |e| return e,
+            else => return false,
+        };
         c.stats.recovery_hash_bytes += hashed.bytes;
         if (!hashed.matches) return false;
-        // matching bytes != durable bytes
-        try c.sync(file);
-        try c.syncAncestors(expected.path);
+        c.syncFinished(expected.path);
         return true;
+    }
+    fn syncFinished(c: *Context, path: []const u8) void {
+        var parent = fs.openParentBeneath(c.io, c.root, path) catch return;
+        defer parent.close(c.io);
+        // windows: write access required for a flush
+        var file = fs.openExisting(c.io, parent.dir, parent.basename, .read_write) catch return;
+        defer file.close(c.io);
+        c.sync(file) catch return;
+        c.syncAncestors(path) catch {};
     }
     fn recover(c: *Context) !void {
         while (c.state.next < c.directory.units.len) {
             const unit = c.directory.units[@intCast(c.state.next)];
             const index = unit.target;
-            if (!c.left_files[index] and !try c.recoveryHashMatches(index)) break;
+            if (!c.left_files[index] and !try c.finalAlready(@intCast(c.state.next))) break;
             c.state.next += 1;
             c.stats.units_recovered += 1;
             try c.event("finished-output-recovered");
         }
         for (c.plan.files, 0..) |file, index| {
+            // A file left as it is is never overwritten, so nothing of it is preserved.
+            if (c.left_files[index]) continue;
             if (file.writer) |writer| if (writer < c.state.next and file.save_bytes != 0 and
                 file.last_use != null and file.last_use.? >= c.state.next)
             {
@@ -940,14 +943,6 @@ const Context = struct {
     fn finishedUnit(c: *Context, index: usize) void {
         c.finished_units[index] = true;
         while (c.state.next < c.directory.units.len and c.finished_units[@intCast(c.state.next)]) c.state.next += 1;
-    }
-    /// Whether unit `index`'s target already holds its final content, from an earlier attempt
-    /// at this update. A shared target (more than one link) is never taken as final here.
-    fn finalAlready(c: *Context, index: usize) !bool {
-        return c.recoveryHashMatches(c.directory.units[index].target) catch |err| switch (err) {
-            error.UnsafeTargetHardlink => false,
-            else => |e| return e,
-        };
     }
     /// After `state.next` moved on from `before`: checkpoints at each `checkpoint_units` boundary
     /// it passed, and releases preserved sources no longer needed.
@@ -2354,13 +2349,20 @@ const Decoder = struct {
 };
 
 /// Per file of the package: whether `leave` names it. Paths are matched with either slash and
-/// in any letter case; one that isn't a target the package writes is `error.NotAnUpdateTarget`.
+/// in any letter case; one that isn't a target of the package (written or kept as it is) is
+/// `error.NotAnUpdateTarget`.
 fn leftFiles(a: std.mem.Allocator, directory: ziff.Directory, plan: plan_mod.Plan, leave: []const []const u8) ![]bool {
     const left = try a.alloc(bool, directory.files.len);
     @memset(left, false);
+    const kept = try a.alloc(bool, directory.files.len);
+    defer a.free(kept);
+    @memset(kept, false);
+    for (directory.ops) |op| if (op.kind == .keep) {
+        kept[op.target] = true;
+    };
     outer: for (leave) |wanted| {
         for (directory.files, 0..) |file, index| {
-            if (plan.files[index].writer == null or file.path.len != wanted.len) continue;
+            if ((plan.files[index].writer == null and !kept[index]) or file.path.len != wanted.len) continue;
             const same = for (file.path, wanted) |x, y| {
                 const lhs = if (x == '\\') '/' else std.ascii.toLower(x);
                 const rhs = if (y == '\\') '/' else std.ascii.toLower(y);
@@ -2439,6 +2441,7 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
 
     var work: ?std.Io.Dir = null;
     defer if (work) |*dir| dir.close(io);
+    var next: u64 = 0;
     var state_bytes: [state_length + 1]u8 = undefined;
     if (root.readFile(io, work_name ++ "/state", &state_bytes)) |bytes| {
         const state = try decodeState(bytes);
@@ -2448,6 +2451,7 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
             return .{};
         } else {
             work = try root.openDir(io, work_name, .{ .access_sub_paths = true, .follow_symlinks = false });
+            next = state.next;
         }
     } else |err| switch (err) {
         error.FileNotFound => {},
@@ -2457,8 +2461,9 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
     const buffer = try a.alloc(u8, 1024 * 1024);
     const final = try a.alloc(bool, directory.units.len);
     @memset(final, false);
+    // Units before `next` were finished and made durable by the stopped apply.
     if (work != null) for (directory.units, 0..) |unit, index| {
-        final[index] = try targetFinal(io, root, directory.files[unit.target], buffer);
+        final[index] = index < next or try targetFinal(io, root, directory.files[unit.target], buffer);
     };
 
     // Why each source can't give its old content, if it can't.
@@ -2500,6 +2505,9 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
             defer start = end;
             const why = gone[ref.file] orelse continue;
             if (!readsRangeOf(recipes[index].reads, start, end)) continue;
+            // A unit after the rewrite that needed nothing saved reads what the rewrite kept.
+            const source = plan.files[ref.file];
+            if (why == .rewritten and index > source.writer.? and source.save_bytes == 0) continue;
             const from = directory.files[ref.file].path;
             if (ref.file == target) {
                 found = .{ .path = from, .from = from, .reason = switch (why) {
@@ -2528,6 +2536,17 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
         if (seen.links == 1) continue;
         try shared.append(allocator, .{ .path = try allocator.dupe(u8, path), .size = seen.size });
         shared_bytes +|= seen.size;
+    }
+    // Files the update keeps as they are must already be the new version's.
+    for (directory.ops) |op| {
+        if (op.kind != .keep) continue;
+        const expected = directory.files[op.target];
+        const observed = try observe(io, root, expected.path);
+        const reason: CantReason = if (observed) |seen|
+            if (seen.size == expected.size) continue else .different_version
+        else
+            .missing;
+        try cant.append(allocator, .{ .path = try allocator.dupe(u8, expected.path), .reason = reason, .from = try allocator.dupe(u8, expected.path) });
     }
     return .{ .cant = try cant.toOwnedSlice(allocator), .shared = try shared.toOwnedSlice(allocator), .shared_bytes = shared_bytes };
 }
