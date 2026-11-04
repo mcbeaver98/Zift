@@ -33,6 +33,9 @@ pub const Request = struct {
     /// slash, any letter case). Their files aren't written or checked, and the update can still
     /// finish. A path that isn't a target of the `.ziff` is `error.NotAnUpdateTarget`.
     leave: []const []const u8 = &.{},
+    /// `.ziff` only: filled with what the menu or `options` settled, before anything is applied,
+    /// without the backup folder, so later updates can go on with the same answers.
+    chosen: ?*ApplyOptions = null,
 };
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, request: Request) !void {
@@ -407,6 +410,10 @@ fn applyZiff(
     };
     defer opened.deinit();
     const options = try resolveOptions(scratch, io, request, try menuTitle(scratch, opened.header), opened.header.source_identity, true);
+    if (request.chosen) |chosen| {
+        chosen.* = options;
+        chosen.backup_dir = null;
+    }
     progress.start("Checking");
     var confirmation: ZiffConfirmation = .{
         .allocator = scratch,

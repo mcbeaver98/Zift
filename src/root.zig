@@ -149,6 +149,19 @@ pub fn checkZiff(allocator: std.mem.Allocator, io: std.Io, request: ZiffCheckReq
     return inplace.check(allocator, io, update.package, update.opened, install, &view);
 }
 
+/// Whether the `.ziff` at `delta_path` is the one whose update of `directory_path` was stopped
+/// part-way (`applyDelta` with any other is `error.DifferentInterruptedPackage`). Reads only.
+/// `error.OnlyZiffSupported` for another kind of file.
+pub fn ziffIsStopped(allocator: std.mem.Allocator, io: std.Io, delta_path: []const u8, directory_path: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const update = try openZiffForCheck(arena.allocator(), io, delta_path);
+    defer update.close(io);
+    var install = try std.Io.Dir.cwd().openDir(io, directory_path, .{ .access_sub_paths = true });
+    defer install.close(io);
+    return inplace.isStopped(arena.allocator(), io, update.package, update.opened, install);
+}
+
 const OpenedZiff = struct {
     package: std.Io.File,
     opened: *ziff_file.Opened,
@@ -1284,6 +1297,53 @@ test "extra_bytes matches the apply's own estimate" {
     var capture: Capture = .{};
     _ = s.apply(.{ .confirm = Capture.confirm, .confirm_context = &capture }) catch {};
     try std.testing.expectEqual(capture.extra, found.extra_bytes);
+}
+
+test "applyDelta reports what the menu chose" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const old = try repeated(a, "game file\n", 700);
+    const update = try sceneStep(s, "update.ziff", &.{.{ .path = "a", .old = old, .new = try std.mem.concat(a, u8, &.{ old, "v2" }) }});
+    try s.put("game/a", old);
+    // This folder isn't a real game, so "Apply anyway?" comes before "Continue?".
+    var script: ScriptedPrompter = .{ .answers = &.{ .{ .toggles = &.{ false, true, false } }, .{ .yes_no = true }, .{ .yes_no = true } } };
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    var chosen: ApplyOptions = .{};
+    try applyDelta(a, s.io, .{ .delta_path = update, .directory_path = try s.path("game"), .prompter = script.prompter(), .out = &output.writer, .chosen = &chosen });
+    try std.testing.expect(chosen.verify);
+    try std.testing.expect(!chosen.force);
+    try std.testing.expect(chosen.backup_dir == null);
+}
+
+test "ziffIsStopped tells the stopped file from any other" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const old = try repeated(a, "game file\n", 700);
+    const new = try std.mem.concat(a, u8, &.{ old, "v2" });
+    const stopped = try sceneStep(s, "stopped.ziff", &.{.{ .path = "a", .old = old, .new = new }});
+    const other = try sceneStep(s, "other.ziff", &.{.{ .path = "a", .old = new, .new = try std.mem.concat(a, u8, &.{ new, "v3" }) }});
+    try s.put("game/a", old);
+    const game = try s.path("game");
+
+    try std.testing.expect(!try ziffIsStopped(a, s.io, stopped, game));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(s.io, "game/.zift-work", .{}));
+
+    try testing.stopUpdatePartWay(a, s.io, stopped, game);
+    try std.testing.expect(try ziffIsStopped(a, s.io, stopped, game));
+    try std.testing.expect(!try ziffIsStopped(a, s.io, other, game));
+
+    var script: ScriptedPrompter = .{ .answers = &.{} };
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    try applyDelta(a, s.io, .{ .delta_path = stopped, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
+    try std.testing.expect(!try ziffIsStopped(a, s.io, stopped, game));
 }
 
 test "a finished file that can't be opened for writing doesn't stop a resumed update" {

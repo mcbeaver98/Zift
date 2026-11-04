@@ -2373,6 +2373,17 @@ fn packageId(a: std.mem.Allocator, io: std.Io, package: std.Io.File, opened: *co
     return package_id;
 }
 
+/// Whether `opened` is the package of an apply stopped part-way in `root`. Reads only.
+pub fn isStopped(a: std.mem.Allocator, io: std.Io, package: std.Io.File, opened: *const ziff_file.Opened, root: std.Io.Dir) !bool {
+    var state_bytes: [state_length + 1]u8 = undefined;
+    const bytes = root.readFile(io, work_name ++ "/state", &state_bytes) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |e| return e,
+    };
+    const state = try decodeState(bytes);
+    return !state.complete and state.package.eql(try packageId(a, io, package, opened));
+}
+
 /// The most extra space applying units from `next` on needs, from the plan's observed sizes. An
 /// estimate only: sparse or copy-on-write allocation may differ. With `resumed`, what a stopped
 /// apply already saved doesn't count again; without it (`resumed` null) everything is new.
