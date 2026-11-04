@@ -398,10 +398,6 @@ const Context = struct {
     }
     fn estimateExtra(c: *Context) !u64 {
         if (c.state.complete) return 0;
-        // estimate only: sparse/CoW allocation may differ
-        const newly_saved = try c.a.alloc(u64, c.plan.files.len);
-        @memset(newly_saved, 0);
-        defer c.a.free(newly_saved);
         if (c.stats.resumed) {
             var count: usize = 0;
             for (c.plan.files) |file| if (file.writer != null or file.removed) {
@@ -417,53 +413,7 @@ const Context = struct {
                 };
             };
         }
-        const round = struct {
-            fn bytes(n: u64) !u64 {
-                const sum = std.math.add(u64, n, 4095) catch return error.SpaceEstimateOverflow;
-                return sum & ~@as(u64, 4095);
-            }
-        };
-        var balance: i128 = 0;
-        var live: u64 = 0;
-        var peak: i128 = 0;
-        for (c.plan.remove_initial) |index| {
-            const file = c.plan.files[index];
-            if (file.observed_single_link) balance -= try round.bytes(file.observed_size);
-        }
-        var release: usize = @intCast(c.state.next);
-        var pending_names = false;
-        var displaced = false;
-        for (c.plan.files) |f| displaced = displaced or f.displaced;
-        for (c.directory.units[@intCast(c.state.next)..], @as(usize, @intCast(c.state.next))..) |unit, ui| {
-            const index = unit.target;
-            const file = &c.plan.files[index];
-            if (file.save_bytes != 0 and (!c.stats.resumed or !try c.artifactExists(index, true))) {
-                newly_saved[index] = try round.bytes(file.save_bytes);
-                live = std.math.add(u64, live, newly_saved[index]) catch return error.SpaceEstimateOverflow;
-            }
-            peak = @max(peak, balance + live);
-            balance += @as(i128, try round.bytes(c.directory.files[index].size)) - @as(i128, try round.bytes(file.observed_size));
-            if (file.observed_size == 0) balance += 4096;
-            // An own copy of a shared target: the other name keeps the old file's space.
-            if (c.options.copy_shared and file.observed_size != 0 and !file.observed_single_link)
-                balance += try round.bytes(file.observed_size);
-            peak = @max(peak, balance + live);
-            // single-link estimate invalid after shape changes
-            pending_names = pending_names or !file.observed_single_link or displaced or c.stats.resumed;
-            const boundary = (ui + 1) % c.options.checkpoint_units == 0 or ui + 1 == c.directory.units.len;
-            if (!c.options.batch_directory_sync or boundary or !pending_names) {
-                while (release <= ui) : (release += 1) {
-                    for (c.plan.release[release]) |released| {
-                        live -= newly_saved[released];
-                        const old = c.plan.files[released];
-                        if (old.removed and old.observed_single_link) balance -= try round.bytes(old.observed_size);
-                    }
-                }
-            }
-            if (boundary) pending_names = false;
-        }
-        if (peak > std.math.maxInt(u64) - 64 * 1024) return error.SpaceEstimateOverflow;
-        return @as(u64, @intCast(peak)) + 64 * 1024;
+        return peakExtra(c.a, c.directory, c.plan, @intCast(c.state.next), c.options, c);
     }
     fn artifactExists(c: *Context, index: usize, backup: bool) !bool {
         var buffer: [64]u8 = undefined;
@@ -1829,10 +1779,31 @@ test "an apply leaving files that stops is listed again by the check" {
     try std.testing.expectError(error.Interrupted, run(a, io, package, &opened, root, .{ .leave = &.{"m"}, .event = Stop.event }));
     interrupt.reset();
     try std.testing.expect(try unfinished(io, root));
-    const again = try check(a, io, package, &opened, root);
+    const view = try View.init(a, &.{});
+    const again = try check(a, io, package, &opened, root, &view);
     try std.testing.expectEqual(@as(usize, 1), again.cant.len);
     try std.testing.expectEqualStrings("m", again.cant[0].path);
     try std.testing.expectEqual(CantReason.missing, again.cant[0].reason);
+}
+
+test "View removes files an earlier step removes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "gone", .data = "still here" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept", .data = "still here" });
+    var files = [_]ziff.FileEntry{.{ .path = "gone", .size = 10, .digest = ids.Digest.of("x") }};
+    var removed = [_][]const u8{"gone"};
+    var view = try View.init(a, &.{"gone"});
+    try std.testing.expect(try view.isOld("GONE"));
+    try view.after(.{ .files = &files, .ops = &.{}, .units = &.{}, .sources = &.{}, .removed = &removed }, &.{});
+
+    try std.testing.expect((try view.observed(io, tmp.dir, "gone")) == null);
+    try std.testing.expect(!try view.isOld("gone"));
+    try std.testing.expectEqual(@as(u64, 10), (try view.observed(io, tmp.dir, "kept")).?.size);
 }
 
 test "a rerun reads another file's old content correctly after an earlier attempt rewrote that file" {
@@ -2402,6 +2373,125 @@ fn packageId(a: std.mem.Allocator, io: std.Io, package: std.Io.File, opened: *co
     return package_id;
 }
 
+/// The most extra space applying units from `next` on needs, from the plan's observed sizes. An
+/// estimate only: sparse or copy-on-write allocation may differ. With `resumed`, what a stopped
+/// apply already saved doesn't count again; without it (`resumed` null) everything is new.
+fn peakExtra(a: std.mem.Allocator, directory: ziff.Directory, plan: plan_mod.Plan, next: usize, options: Options, resumed: ?*Context) !u64 {
+    const is_resumed = if (resumed) |c| c.stats.resumed else false;
+    const newly_saved = try a.alloc(u64, plan.files.len);
+    @memset(newly_saved, 0);
+    defer a.free(newly_saved);
+    const round = struct {
+        fn bytes(n: u64) !u64 {
+            const sum = std.math.add(u64, n, 4095) catch return error.SpaceEstimateOverflow;
+            return sum & ~@as(u64, 4095);
+        }
+    };
+    var balance: i128 = 0;
+    var live: u64 = 0;
+    var peak: i128 = 0;
+    for (plan.remove_initial) |index| {
+        const file = plan.files[index];
+        if (file.observed_single_link) balance -= try round.bytes(file.observed_size);
+    }
+    var release: usize = next;
+    var pending_names = false;
+    var displaced = false;
+    for (plan.files) |f| displaced = displaced or f.displaced;
+    for (directory.units[next..], next..) |unit, ui| {
+        const index = unit.target;
+        const file = &plan.files[index];
+        if (file.save_bytes != 0 and (!is_resumed or !try resumed.?.artifactExists(index, true))) {
+            newly_saved[index] = try round.bytes(file.save_bytes);
+            live = std.math.add(u64, live, newly_saved[index]) catch return error.SpaceEstimateOverflow;
+        }
+        peak = @max(peak, balance + live);
+        balance += @as(i128, try round.bytes(directory.files[index].size)) - @as(i128, try round.bytes(file.observed_size));
+        if (file.observed_size == 0) balance += 4096;
+        // An own copy of a shared target: the other name keeps the old file's space.
+        if (options.copy_shared and file.observed_size != 0 and !file.observed_single_link)
+            balance += try round.bytes(file.observed_size);
+        peak = @max(peak, balance + live);
+        // single-link estimate invalid after shape changes
+        pending_names = pending_names or !file.observed_single_link or displaced or is_resumed;
+        const boundary = (ui + 1) % options.checkpoint_units == 0 or ui + 1 == directory.units.len;
+        if (!options.batch_directory_sync or boundary or !pending_names) {
+            while (release <= ui) : (release += 1) {
+                for (plan.release[release]) |released| {
+                    live -= newly_saved[released];
+                    const old = plan.files[released];
+                    if (old.removed and old.observed_single_link) balance -= try round.bytes(old.observed_size);
+                }
+            }
+        }
+        if (boundary) pending_names = false;
+    }
+    if (peak > std.math.maxInt(u64) - 64 * 1024) return error.SpaceEstimateOverflow;
+    return @as(u64, @intCast(peak)) + 64 * 1024;
+}
+
+/// A file's size and number of names (hard links).
+const Observed = struct { size: u64, links: u64 };
+
+/// The folder as earlier updates would leave it, for `check`: what they write or remove, and the
+/// files known to hold old content, whatever their size. Paths match with either slash and in any
+/// letter case. Allocates with `a` and frees nothing: give it an arena.
+pub const View = struct {
+    a: std.mem.Allocator,
+    /// A size an earlier update leaves (one name), or null for a file it removes.
+    written: std.StringHashMapUnmanaged(?u64) = .empty,
+    old: std.StringHashMapUnmanaged(void) = .empty,
+    /// Whether an earlier update is in the picture, so `.zift-work` isn't this update's.
+    later: bool = false,
+
+    pub fn init(a: std.mem.Allocator, known_old: []const []const u8) !View {
+        var view: View = .{ .a = a };
+        for (known_old) |path| try view.old.put(a, try key(a, path), {});
+        return view;
+    }
+
+    fn key(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+        const copy = try a.dupe(u8, path);
+        for (copy) |*char| char.* = if (char.* == '\\') '/' else std.ascii.toLower(char.*);
+        return copy;
+    }
+
+    /// Adds an update applied leaving `leave`: those stay what they are, and are old from here on.
+    /// A file it writes whole has its new size and is no longer old, as is one it removes.
+    pub fn after(self: *View, directory: ziff.Directory, leave: []const []const u8) !void {
+        self.later = true;
+        var left: std.StringHashMapUnmanaged(void) = .empty;
+        for (leave) |path| try left.put(self.a, try key(self.a, path), {});
+        for (directory.removed) |path| {
+            const k = try key(self.a, path);
+            try self.written.put(self.a, k, null);
+            _ = self.old.remove(k);
+        }
+        for (directory.ops) |op| {
+            const file = directory.files[op.target];
+            const k = try key(self.a, file.path);
+            if (left.contains(k)) {
+                try self.old.put(self.a, k, {});
+            } else if (op.kind != .keep) {
+                try self.written.put(self.a, k, file.size);
+                _ = self.old.remove(k);
+            }
+        }
+    }
+
+    /// `path` as the earlier updates leave it, or as it is in `root` where they don't touch it.
+    pub fn observed(self: *const View, io: std.Io, root: std.Io.Dir, path: []const u8) !?Observed {
+        if (self.written.get(try key(self.a, path))) |size| {
+            return if (size) |known| .{ .size = known, .links = 1 } else null;
+        }
+        return observe(io, root, path);
+    }
+
+    pub fn isOld(self: *const View, path: []const u8) !bool {
+        return self.old.contains(try key(self.a, path));
+    }
+};
+
 /// Why a target can't be produced as things stand.
 pub const CantReason = enum {
     /// A file it's made from (usually its own old version) isn't there.
@@ -2424,14 +2514,17 @@ pub const Check = struct {
     /// Targets with more than one link that can be produced; `copy_shared` copies them first.
     shared: []const Shared = &.{},
     shared_bytes: u64 = 0,
+    /// The most extra space the apply needs, as it would estimate it (errs high for a stopped one).
+    extra_bytes: u64 = 0,
 };
 
 /// What applying `opened` to `root` would meet, without changing anything: no `.zift-work` is
 /// made. For an apply of this package that was stopped part-way, a target already holding its
 /// final content doesn't count, and a source with a preserved copy in `.zift-work` isn't checked
-/// (the apply reads it from there). Content that differs at the right size is only found while
-/// applying. Everything returned is allocated with `allocator`.
-pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opened: *const ziff_file.Opened, root: std.Io.Dir) !Check {
+/// (the apply reads it from there). `view` is the folder as earlier updates would leave it. Content
+/// that differs at the right size is only found while applying, except in a file `view` knows is
+/// old. Everything returned is allocated with `allocator`.
+pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opened: *const ziff_file.Opened, root: std.Io.Dir, view: *const View) !Check {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2443,7 +2536,9 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
     defer if (work) |*dir| dir.close(io);
     var next: u64 = 0;
     var state_bytes: [state_length + 1]u8 = undefined;
-    if (root.readFile(io, work_name ++ "/state", &state_bytes)) |bytes| {
+    if (view.later) {
+        // `.zift-work` belongs to an earlier update.
+    } else if (root.readFile(io, work_name ++ "/state", &state_bytes)) |bytes| {
         const state = try decodeState(bytes);
         if (!state.package.eql(try packageId(a, io, package, opened))) {
             if (!state.complete) return error.DifferentInterruptedPackage;
@@ -2481,15 +2576,11 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
                 continue;
             };
         }
-        var object = fs.openReadBeneath(io, root, directory.files[index].path) catch |err| switch (err) {
-            error.FileNotFound, error.PathAncestorNotDirectory, error.IsDir, error.NotDir => {
-                gone[index] = .missing;
-                continue;
-            },
-            else => |e| return e,
+        const seen = try view.observed(io, root, directory.files[index].path) orelse {
+            gone[index] = .missing;
+            continue;
         };
-        defer object.close(io);
-        if ((try object.stat(io)).size < file.required_length) gone[index] = .short;
+        if (seen.size < file.required_length or try view.isOld(directory.files[index].path)) gone[index] = .short;
     }
 
     var cant: std.ArrayList(Cant) = .empty;
@@ -2520,12 +2611,12 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
             if (found == null) found = .{ .path = directory.files[target].path, .from = from, .reason = .depends_on };
         }
         const path = directory.files[target].path;
-        const observed = try observe(io, root, path);
+        const observed = try view.observed(io, root, path);
         // Unchanged ranges are kept in place in the target ("skips"), so it must reach them.
         const skips = recipes[index].skips;
         if (found == null and skips.len != 0) {
             if (observed) |seen| {
-                if (seen.size < skips[skips.len - 1].end()) found = .{ .path = path, .from = path, .reason = .different_version };
+                if (seen.size < skips[skips.len - 1].end() or try view.isOld(path)) found = .{ .path = path, .from = path, .reason = .different_version };
             } else found = .{ .path = path, .from = path, .reason = .missing };
         }
         if (found) |one| {
@@ -2541,14 +2632,22 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
     for (directory.ops) |op| {
         if (op.kind != .keep) continue;
         const expected = directory.files[op.target];
-        const observed = try observe(io, root, expected.path);
+        const observed = try view.observed(io, root, expected.path);
         const reason: CantReason = if (observed) |seen|
-            if (seen.size == expected.size) continue else .different_version
+            if (seen.size == expected.size and !try view.isOld(expected.path)) continue else .different_version
         else
             .missing;
         try cant.append(allocator, .{ .path = try allocator.dupe(u8, expected.path), .reason = reason, .from = try allocator.dupe(u8, expected.path) });
     }
-    return .{ .cant = try cant.toOwnedSlice(allocator), .shared = try shared.toOwnedSlice(allocator), .shared_bytes = shared_bytes };
+    // The same figures the apply fills in before its own estimate. Shared files get their copies.
+    for (plan.files, 0..) |*file, index| {
+        if (file.writer == null and !file.removed) continue;
+        const seen = try view.observed(io, root, directory.files[index].path) orelse continue;
+        file.observed_size = seen.size;
+        file.observed_single_link = seen.links == 1;
+    }
+    const extra = try peakExtra(a, directory, plan, @intCast(next), .{ .copy_shared = true }, null);
+    return .{ .cant = try cant.toOwnedSlice(allocator), .shared = try shared.toOwnedSlice(allocator), .shared_bytes = shared_bytes, .extra_bytes = extra };
 }
 
 /// Whether the target `expected` already holds its final content (read only).
@@ -2564,7 +2663,7 @@ fn targetFinal(io: std.Io, root: std.Io.Dir, expected: ziff.FileEntry, buffer: [
 }
 
 /// The file at `path`'s size and number of names (hard links), or null when there's no file.
-fn observe(io: std.Io, root: std.Io.Dir, path: []const u8) !?struct { size: u64, links: u64 } {
+fn observe(io: std.Io, root: std.Io.Dir, path: []const u8) !?Observed {
     var file = fs.openReadBeneath(io, root, path) catch |err| switch (err) {
         error.FileNotFound, error.PathAncestorNotDirectory, error.IsDir, error.NotDir => return null,
         else => |e| return e,

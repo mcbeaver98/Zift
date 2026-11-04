@@ -107,7 +107,16 @@ pub fn applyDelta(allocator: std.mem.Allocator, io: std.Io, request: ApplyReques
 }
 
 const inplace = @import("apply/inplace.zig");
-pub const ZiffCheckRequest = struct { delta_path: []const u8, directory_path: []const u8 };
+/// A `.ziff` that will have run before the one being checked, and the targets it leaves as they are.
+pub const ZiffEarlier = struct { delta_path: []const u8, leave: []const []const u8 = &.{} };
+pub const ZiffCheckRequest = struct {
+    delta_path: []const u8,
+    directory_path: []const u8,
+    /// Updates that will have run first, in order: the folder is seen as they would leave it.
+    earlier: []const ZiffEarlier = &.{},
+    /// Files known to hold old content (left before a stop), whatever their size.
+    known_old: []const []const u8 = &.{},
+};
 pub const ZiffCantReason = inplace.CantReason;
 pub const ZiffCant = inplace.Cant;
 pub const ZiffShared = inplace.Shared;
@@ -118,22 +127,50 @@ pub const ZiffCheck = inplace.Check;
 /// stand (`cant`, with why), and the targets shared with another folder (`shared`, hard links,
 /// which `ApplyRequest.copy_shared` gives their own copy). For an update of this `.ziff` that was
 /// stopped part-way, targets already holding their final content don't count.
+/// With `earlier`, the folder is seen as those updates would leave it, and an update stopped
+/// part-way is taken to be the first of them: nothing is written, and no `.zift-work` is read.
+/// `extra_bytes` is the update's working space, as the apply would estimate it.
 /// `error.OnlyZiffSupported` for another kind of file, `error.DifferentInterruptedPackage` when
 /// another `.ziff`'s update was stopped part-way there. Everything returned is allocated with
 /// `allocator`.
 pub fn checkZiff(allocator: std.mem.Allocator, io: std.Io, request: ZiffCheckRequest) !ZiffCheck {
-    const fs = @import("core/fs.zig");
-    var container = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(request.delta_path) orelse ".", .{});
-    defer container.close(io);
-    const name = std.fs.path.basename(request.delta_path);
-    if (try classify.classify(io, container, name) != .ziff) return error.OnlyZiffSupported;
-    var package = try fs.openReadContentAuthority(io, container, name);
-    defer package.close(io);
-    var opened = try ziff_file.openFile(allocator, io, package);
-    defer opened.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var view = try inplace.View.init(arena.allocator(), request.known_old);
+    for (request.earlier) |earlier| {
+        const before = try openZiffForCheck(arena.allocator(), io, earlier.delta_path);
+        defer before.close(io);
+        try view.after(before.opened.directory, earlier.leave);
+    }
+    const update = try openZiffForCheck(arena.allocator(), io, request.delta_path);
+    defer update.close(io);
     var install = try std.Io.Dir.cwd().openDir(io, request.directory_path, .{ .access_sub_paths = true, .iterate = true });
     defer install.close(io);
-    return inplace.check(allocator, io, package, &opened, install);
+    return inplace.check(allocator, io, update.package, update.opened, install, &view);
+}
+
+const OpenedZiff = struct {
+    package: std.Io.File,
+    opened: *ziff_file.Opened,
+
+    fn close(self: OpenedZiff, io: std.Io) void {
+        self.opened.deinit();
+        self.package.close(io);
+    }
+};
+
+/// Opens the `.ziff` at `path`; `error.OnlyZiffSupported` for another kind of file.
+fn openZiffForCheck(arena: std.mem.Allocator, io: std.Io, path: []const u8) !OpenedZiff {
+    const fs = @import("core/fs.zig");
+    var container = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+    defer container.close(io);
+    const name = std.fs.path.basename(path);
+    if (try classify.classify(io, container, name) != .ziff) return error.OnlyZiffSupported;
+    const package = try fs.openReadContentAuthority(io, container, name);
+    errdefer package.close(io);
+    const opened = try arena.create(ziff_file.Opened);
+    opened.* = try ziff_file.openFile(arena, io, package);
+    return .{ .package = package, .opened = opened };
 }
 
 pub const UpdateFileKind = enum { ziff, archive };
@@ -1086,6 +1123,167 @@ test "the check lists unchanged files that are missing or another size, and leav
     const stats = try s.apply(.{ .leave = &.{ "kept", "sized" }, .verify_finished = true });
     try std.testing.expectEqual(@as(u64, 0), stats.errors);
     try std.testing.expect(!try unfinishedUpdate(s.io, try s.path("game")));
+}
+
+/// A `.ziff` called `name` next to the scene's game, changing `files`.
+fn sceneStep(s: Scene, name: []const u8, files: []const testing.Changed) ![]const u8 {
+    const delta_path = try s.path(name);
+    try testing.writeDelta(s.a, s.io, delta_path, .{ .source_version = "1", .target_version = "2", .files = files });
+    return delta_path;
+}
+
+test "checkZiff sees the game as earlier steps leave it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const v1 = try repeated(a, "file a, version one\n", 600);
+    const v2 = try std.mem.concat(a, u8, &.{ v1, try repeated(a, "file a, version two\n", 600) });
+    const v3 = try std.mem.concat(a, u8, &.{ v2, "version three" });
+    const step1 = try sceneStep(s, "step1.ziff", &.{.{ .path = "a", .old = v1, .new = v2 }});
+    const step2 = try sceneStep(s, "step2.ziff", &.{.{ .path = "a", .old = v2, .new = v3 }});
+    try s.put("game/a", v1);
+    const game = try s.path("game");
+
+    const alone = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game });
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(alone, "a").?.reason);
+
+    const after = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game, .earlier = &.{.{ .delta_path = step1 }} });
+    try std.testing.expectEqual(@as(usize, 0), after.cant.len);
+    // Nothing changed.
+    try std.testing.expectEqualStrings(v1, try s.read("game/a"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(s.io, "game/.zift-work", .{}));
+}
+
+test "a file left by an earlier step counts as old even when its size fits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const long = try repeated(a, "sound bank line\n", 700);
+    const short = try repeated(a, "sound bank line\n", 300);
+    const step1 = try sceneStep(s, "step1.ziff", &.{.{ .path = "s", .old = long, .new = try std.mem.concat(a, u8, &.{ long, "v2" }) }});
+    const step2 = try sceneStep(s, "step2.ziff", &.{.{ .path = "s", .old = short, .new = try std.mem.concat(a, u8, &.{ short, "v3" }) }});
+    try s.put("game/s", try repeated(a, "sound bank line\n", 400));
+    const game = try s.path("game");
+
+    // Step 1 can't make it, and by size alone step 2 could.
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(try checkZiff(a, s.io, .{ .delta_path = step1, .directory_path = game }), "s").?.reason);
+    try std.testing.expectEqual(@as(usize, 0), (try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game })).cant.len);
+
+    const after = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game, .earlier = &.{.{ .delta_path = step1, .leave = &.{"s"} }} });
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(after, "s").?.reason);
+    // The same from a list kept across a stop, in any letter case and either slash.
+    const known = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game, .known_old = &.{"S"} });
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(known, "s").?.reason);
+}
+
+test "a later step that writes a left file whole fixes it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const long = try repeated(a, "sound bank line\n", 700);
+    const whole = try noise(a, 11, 30000);
+    const step1 = try sceneStep(s, "step1.ziff", &.{.{ .path = "s", .old = long, .new = try std.mem.concat(a, u8, &.{ long, "v2" }) }});
+    // A `.ziff` holds at least one changed file, so `other` is here for that.
+    const other = try repeated(a, "another file\n", 700);
+    const step2 = try sceneStep(s, "step2.ziff", &.{
+        .{ .path = "s", .old = null, .new = whole },
+        .{ .path = "other", .old = other, .new = try std.mem.concat(a, u8, &.{ other, "v3" }) },
+    });
+    const step3 = try sceneStep(s, "step3.ziff", &.{.{ .path = "s", .old = whole, .new = try std.mem.concat(a, u8, &.{ whole, "v4" }) }});
+    try s.put("game/s", "too short");
+    try s.put("game/other", other);
+    const game = try s.path("game");
+
+    const second = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game, .earlier = &.{.{ .delta_path = step1, .leave = &.{"s"} }} });
+    try std.testing.expectEqual(@as(usize, 0), second.cant.len);
+    const third = try checkZiff(a, s.io, .{ .delta_path = step3, .directory_path = game, .earlier = &.{ .{ .delta_path = step1, .leave = &.{"s"} }, .{ .delta_path = step2 } } });
+    try std.testing.expectEqual(@as(usize, 0), third.cant.len);
+}
+
+test "a target made from a left file is depends_on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const long = try repeated(a, "sound bank line\n", 700);
+    const old = try noise(a, 12, 30000);
+    const step1 = try sceneStep(s, "step1.ziff", &.{.{ .path = "s", .old = long, .new = try std.mem.concat(a, u8, &.{ long, "v2" }) }});
+    const step2 = try sceneStep(s, "step2.ziff", &.{
+        .{ .path = "s", .old = old, .new = try std.mem.concat(a, u8, &.{ old, "v3" }) },
+        .{ .path = "t", .old = null, .new = try std.mem.concat(a, u8, &.{ old, "x" }) },
+    });
+    try s.put("game/s", old);
+    const game = try s.path("game");
+
+    const after = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game, .earlier = &.{.{ .delta_path = step1, .leave = &.{"s"} }} });
+    const t = findCant(after, "t").?;
+    try std.testing.expectEqual(ZiffCantReason.depends_on, t.reason);
+    try std.testing.expectEqualStrings("s", t.from);
+}
+
+test "a stopped apply doesn't get in the way of checking a later step" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const v1 = try repeated(a, "file a, version one\n", 600);
+    const v2 = try std.mem.concat(a, u8, &.{ v1, "version two" });
+    const step1 = try sceneStep(s, "step1.ziff", &.{.{ .path = "a", .old = v1, .new = v2 }});
+    const step2 = try sceneStep(s, "step2.ziff", &.{.{ .path = "a", .old = v2, .new = try std.mem.concat(a, u8, &.{ v2, "version three" }) }});
+    try s.put("game/a", v1);
+    const game = try s.path("game");
+    try testing.stopUpdatePartWay(a, s.io, step1, game);
+
+    try std.testing.expectError(error.DifferentInterruptedPackage, checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game }));
+    const after = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game, .earlier = &.{.{ .delta_path = step1 }} });
+    try std.testing.expectEqual(@as(usize, 0), after.cant.len);
+}
+
+test "extra_bytes matches the apply's own estimate" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Scene.init(a, &tmp);
+    const x_old = try noise(a, 13, 200000);
+    const y_old = try noise(a, 14, 90000);
+    try s.delta(&.{
+        .{ .path = "x", .old = x_old, .new = try std.mem.concat(a, u8, &.{ x_old, try noise(a, 15, 70000) }) },
+        .{ .path = "y", .old = y_old, .new = try std.mem.concat(a, u8, &.{ try noise(a, 16, 5000), y_old }) },
+        .{ .path = "new", .old = null, .new = try noise(a, 17, 40000) },
+    });
+    defer s.close();
+    try s.put("game/x", x_old);
+    try s.put("game/y", y_old);
+    const found = try s.check();
+    try std.testing.expectEqual(@as(usize, 0), found.cant.len);
+    try std.testing.expect(found.extra_bytes != 0);
+
+    const Capture = struct {
+        extra: u64 = 0,
+        fn confirm(context: ?*anyopaque, preview: inplace.Preview) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.extra = preview.estimated_extra_bytes;
+            return false;
+        }
+    };
+    var capture: Capture = .{};
+    _ = s.apply(.{ .confirm = Capture.confirm, .confirm_context = &capture }) catch {};
+    try std.testing.expectEqual(capture.extra, found.extra_bytes);
 }
 
 test "a finished file that can't be opened for writing doesn't stop a resumed update" {
