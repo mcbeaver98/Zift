@@ -448,7 +448,7 @@ const Context = struct {
                 };
             };
         }
-        return peakExtra(c.a, c.directory, c.plan, @intCast(c.state.next), c.options, c);
+        return (try peakExtra(c.a, c.directory, c.plan, @intCast(c.state.next), c.options, c.left_files, c)).peak;
     }
     fn artifactExists(c: *Context, index: usize, backup: bool) !bool {
         var buffer: [64]u8 = undefined;
@@ -2420,10 +2420,12 @@ pub fn isStopped(a: std.mem.Allocator, io: std.Io, package: std.Io.File, opened:
     return !state.complete and state.package.eql(try packageId(a, io, package, opened));
 }
 
-/// The most extra space applying units from `next` on needs, from the plan's observed sizes. An
-/// estimate only: sparse or copy-on-write allocation may differ. With `resumed`, what a stopped
-/// apply already saved doesn't count again; without it (`resumed` null) everything is new.
-fn peakExtra(a: std.mem.Allocator, directory: ziff.Directory, plan: plan_mod.Plan, next: usize, options: Options, resumed: ?*Context) !u64 {
+/// The most extra space applying units from `next` on needs, and how much the folder grows by the
+/// end of them, from the plan's observed sizes. An estimate only: sparse or copy-on-write
+/// allocation may differ. `left` (per file): files that aren't written, so they take no space. With
+/// `resumed`, what a stopped apply already saved doesn't count again; without it (`resumed` null)
+/// everything is new.
+fn peakExtra(a: std.mem.Allocator, directory: ziff.Directory, plan: plan_mod.Plan, next: usize, options: Options, left: []const bool, resumed: ?*Context) !struct { peak: u64, growth: i64 } {
     const is_resumed = if (resumed) |c| c.stats.resumed else false;
     const newly_saved = try a.alloc(u64, plan.files.len);
     @memset(newly_saved, 0);
@@ -2448,19 +2450,22 @@ fn peakExtra(a: std.mem.Allocator, directory: ziff.Directory, plan: plan_mod.Pla
     for (directory.units[next..], next..) |unit, ui| {
         const index = unit.target;
         const file = &plan.files[index];
-        if (file.save_bytes != 0 and (!is_resumed or !try resumed.?.artifactExists(index, true))) {
+        const written = !left[index];
+        if (written and file.save_bytes != 0 and (!is_resumed or !try resumed.?.artifactExists(index, true))) {
             newly_saved[index] = try round.bytes(file.save_bytes);
             live = std.math.add(u64, live, newly_saved[index]) catch return error.SpaceEstimateOverflow;
         }
         peak = @max(peak, balance + live);
-        balance += @as(i128, try round.bytes(directory.files[index].size)) - @as(i128, try round.bytes(file.observed_size));
-        if (file.observed_size == 0) balance += 4096;
-        // An own copy of a shared target: the other name keeps the old file's space.
-        if (options.copy_shared and file.observed_size != 0 and !file.observed_single_link)
-            balance += try round.bytes(file.observed_size);
+        if (written) {
+            balance += @as(i128, try round.bytes(directory.files[index].size)) - @as(i128, try round.bytes(file.observed_size));
+            if (file.observed_size == 0) balance += 4096;
+            // An own copy of a shared target: the other name keeps the old file's space.
+            if (options.copy_shared and file.observed_size != 0 and !file.observed_single_link)
+                balance += try round.bytes(file.observed_size);
+        }
         peak = @max(peak, balance + live);
         // single-link estimate invalid after shape changes
-        pending_names = pending_names or !file.observed_single_link or displaced or is_resumed;
+        pending_names = pending_names or (written and !file.observed_single_link) or displaced or is_resumed;
         const boundary = (ui + 1) % options.checkpoint_units == 0 or ui + 1 == directory.units.len;
         if (!options.batch_directory_sync or boundary or !pending_names) {
             while (release <= ui) : (release += 1) {
@@ -2474,7 +2479,7 @@ fn peakExtra(a: std.mem.Allocator, directory: ziff.Directory, plan: plan_mod.Pla
         if (boundary) pending_names = false;
     }
     if (peak > std.math.maxInt(u64) - 64 * 1024) return error.SpaceEstimateOverflow;
-    return @as(u64, @intCast(peak)) + 64 * 1024;
+    return .{ .peak = @as(u64, @intCast(peak)) + 64 * 1024, .growth = std.math.cast(i64, balance) orelse return error.SpaceEstimateOverflow };
 }
 
 /// A file's size and number of names (hard links).
@@ -2626,8 +2631,11 @@ pub const Check = struct {
     /// Targets with more than one link that can be produced; `copy_shared` copies them first.
     shared: []const Shared = &.{},
     shared_bytes: u64 = 0,
-    /// The most extra space the apply needs, as it would estimate it (errs high for a stopped one).
+    /// The most extra space the apply needs, as it would estimate it (errs high for a stopped one),
+    /// with what can't be produced left as it is.
     extra_bytes: u64 = 0,
+    /// How much the folder grows from here, by the end of the apply (negative when it shrinks).
+    growth_bytes: i64 = 0,
 };
 
 /// What applying `opened` to `root` would meet, without changing anything: no `.zift-work` is
@@ -2700,6 +2708,8 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
     var cant: std.ArrayList(Cant) = .empty;
     var shared: std.ArrayList(Shared) = .empty;
     var shared_bytes: u64 = 0;
+    const not_written = try a.alloc(bool, plan.files.len);
+    @memset(not_written, false);
     for (directory.units, 0..) |unit, index| {
         if (final[index]) continue;
         const target = unit.target;
@@ -2735,6 +2745,8 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
         }
         if (found) |one| {
             try cant.append(allocator, .{ .path = try allocator.dupe(u8, one.path), .reason = one.reason, .from = try allocator.dupe(u8, one.from) });
+            // It can't be written, so it takes no space.
+            not_written[target] = true;
             continue;
         }
         const seen = observed orelse continue;
@@ -2760,8 +2772,19 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
         file.observed_size = seen.size;
         file.observed_single_link = seen.links == 1;
     }
-    const extra = try peakExtra(a, directory, plan, @intCast(next), .{ .copy_shared = true }, null);
-    return .{ .cant = try cant.toOwnedSlice(allocator), .shared = try shared.toOwnedSlice(allocator), .shared_bytes = shared_bytes, .extra_bytes = extra };
+    const estimate = try peakExtra(a, directory, plan, @intCast(next), .{ .copy_shared = true }, not_written, null);
+    return .{ .cant = try cant.toOwnedSlice(allocator), .shared = try shared.toOwnedSlice(allocator), .shared_bytes = shared_bytes, .extra_bytes = estimate.peak, .growth_bytes = estimate.growth };
+}
+
+/// The files an update left that are still as they were left, and so still hold old content.
+pub fn leftStill(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir) ![]const []const u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (try readLeft(arena.allocator(), io, root)) |entry| {
+        if (try entry.unchanged(io, root)) try paths.append(allocator, try allocator.dupe(u8, entry.path));
+    }
+    return paths.toOwnedSlice(allocator);
 }
 
 /// Whether the target `expected` already holds its final content (read only).

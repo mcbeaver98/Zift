@@ -148,6 +148,14 @@ pub fn checkZiff(allocator: std.mem.Allocator, io: std.Io, request: ZiffCheckReq
     return inplace.check(allocator, io, update.package, update.opened, install, &view);
 }
 
+/// The files an update of `directory_path` left as they were and that still are, so they hold old
+/// content. Everything returned is allocated with `allocator`.
+pub fn ziffLeftFiles(allocator: std.mem.Allocator, io: std.Io, directory_path: []const u8) ![]const []const u8 {
+    var install = try std.Io.Dir.cwd().openDir(io, directory_path, .{ .access_sub_paths = true });
+    defer install.close(io);
+    return inplace.leftStill(allocator, io, install);
+}
+
 /// Whether the `.ziff` at `delta_path` is the one whose update of `directory_path` was stopped
 /// part-way (`applyDelta` with any other is `error.DifferentInterruptedPackage`). Reads only.
 /// `error.OnlyZiffSupported` for another kind of file.
@@ -1463,6 +1471,82 @@ test "ziffIsStopped tells the stopped file from any other" {
     var output: std.Io.Writer.Discarding = .init(&.{});
     try applyDelta(a, s.io, .{ .delta_path = stopped, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
     try std.testing.expect(!try ziffIsStopped(a, s.io, stopped, game));
+}
+
+test "the check and the apply agree on working space when a file is left" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Scene.init(a, &tmp);
+    const left_old = try noise(a, 31, 200000);
+    const x_old = try noise(a, 32, 200000);
+    try s.delta(&.{
+        .{ .path = "s", .old = left_old, .new = try std.mem.concat(a, u8, &.{ left_old, try noise(a, 33, 90000) }) },
+        .{ .path = "x", .old = x_old, .new = try std.mem.concat(a, u8, &.{ x_old, try noise(a, 34, 70000) }) },
+    });
+    defer s.close();
+    // Too short for this update, so it's left: it isn't written, so it takes no space.
+    try s.put("game/s", left_old[0 .. left_old.len / 2]);
+    try s.put("game/x", x_old);
+    const found = try s.check();
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(found, "s").?.reason);
+
+    const Capture = struct {
+        extra: u64 = 0,
+        fn confirm(context: ?*anyopaque, preview: inplace.Preview) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.extra = preview.estimated_extra_bytes;
+            return false;
+        }
+    };
+    var capture: Capture = .{};
+    _ = s.apply(.{ .leave = &.{"s"}, .confirm = Capture.confirm, .confirm_context = &capture }) catch {};
+    try std.testing.expectEqual(capture.extra, found.extra_bytes);
+}
+
+test "growth_bytes counts what's still to do" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    var files: std.ArrayList(testing.Changed) = .empty;
+    for (0..80) |number| {
+        const name = try std.fmt.allocPrint(a, "data/g{d:0>3}", .{number});
+        const old = try repeated(a, try std.fmt.allocPrint(a, "{s} line\n", .{name}), 700);
+        try s.put(try std.fmt.allocPrint(a, "game/{s}", .{name}), old);
+        try files.append(a, .{ .path = name, .old = old, .new = try std.mem.concat(a, u8, &.{ old, try repeated(a, "more\n", 2000) }) });
+    }
+    const update = try sceneStep(s, "update.ziff", files.items);
+    const game = try s.path("game");
+    const before = try checkZiff(a, s.io, .{ .delta_path = update, .directory_path = game });
+    try std.testing.expect(before.growth_bytes > 0);
+    try testing.stopUpdateLeaving(a, s.io, update, game, &.{}, 60);
+    const after = try checkZiff(a, s.io, .{ .delta_path = update, .directory_path = game });
+    try std.testing.expect(after.growth_bytes < before.growth_bytes);
+}
+
+test "ziffLeftFiles lists what an update left, while it's as it was" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const long = try repeated(a, "sound bank line\n", 700);
+    const step = try sceneStep(s, "step.ziff", &.{.{ .path = "s", .old = long, .new = try std.mem.concat(a, u8, &.{ long, "v2" }) }});
+    try s.put("game/s", "too short");
+    const game = try s.path("game");
+    try std.testing.expectEqual(@as(usize, 0), (try ziffLeftFiles(a, s.io, game)).len);
+    try applyLeaving(s, step, game, &.{"s"});
+    const left = try ziffLeftFiles(a, s.io, game);
+    try std.testing.expectEqual(@as(usize, 1), left.len);
+    try std.testing.expectEqualStrings("s", left[0]);
+    try s.put("game/s", "replaced by someone");
+    try std.testing.expectEqual(@as(usize, 0), (try ziffLeftFiles(a, s.io, game)).len);
 }
 
 test "a finished file that can't be opened for writing doesn't stop a resumed update" {
