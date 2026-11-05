@@ -114,8 +114,6 @@ pub const ZiffCheckRequest = struct {
     directory_path: []const u8,
     /// Updates that will have run first, in order: the folder is seen as they would leave it.
     earlier: []const ZiffEarlier = &.{},
-    /// Files known to hold old content (left before a stop), whatever their size.
-    known_old: []const []const u8 = &.{},
 };
 pub const ZiffCantReason = inplace.CantReason;
 pub const ZiffCant = inplace.Cant;
@@ -128,15 +126,18 @@ pub const ZiffCheck = inplace.Check;
 /// which `ApplyRequest.copy_shared` gives their own copy). For an update of this `.ziff` that was
 /// stopped part-way, targets already holding their final content don't count.
 /// With `earlier`, the folder is seen as those updates would leave it, and an update stopped
-/// part-way is taken to be the first of them: nothing is written, and no `.zift-work` is read.
-/// `extra_bytes` is the update's working space, as the apply would estimate it.
+/// part-way is taken to be the first of them. Nothing is written. A file an update left is known
+/// to hold old content (recorded in `.zift-work`, and read here) while it's as it was left,
+/// whatever its size. `extra_bytes` is the update's working space, as the apply would estimate it.
 /// `error.OnlyZiffSupported` for another kind of file, `error.DifferentInterruptedPackage` when
 /// another `.ziff`'s update was stopped part-way there. Everything returned is allocated with
 /// `allocator`.
 pub fn checkZiff(allocator: std.mem.Allocator, io: std.Io, request: ZiffCheckRequest) !ZiffCheck {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var view = try inplace.View.init(arena.allocator(), request.known_old);
+    var install = try std.Io.Dir.cwd().openDir(io, request.directory_path, .{ .access_sub_paths = true, .iterate = true });
+    defer install.close(io);
+    var view = try inplace.View.init(arena.allocator(), io, install);
     for (request.earlier) |earlier| {
         const before = try openZiffForCheck(arena.allocator(), io, earlier.delta_path);
         defer before.close(io);
@@ -144,8 +145,6 @@ pub fn checkZiff(allocator: std.mem.Allocator, io: std.Io, request: ZiffCheckReq
     }
     const update = try openZiffForCheck(arena.allocator(), io, request.delta_path);
     defer update.close(io);
-    var install = try std.Io.Dir.cwd().openDir(io, request.directory_path, .{ .access_sub_paths = true, .iterate = true });
-    defer install.close(io);
     return inplace.check(allocator, io, update.package, update.opened, install, &view);
 }
 
@@ -479,6 +478,37 @@ pub const testing = struct {
         };
         defer interrupt.reset();
         if (inplace.run(arena.allocator(), io, package, &opened, install, .{ .event = Stop.event })) |_| {
+            return error.UpdateNotStopped;
+        } else |err| if (err != error.Interrupted) return err;
+    }
+
+    /// Starts applying the `.ziff` at `delta_path` to `directory` leaving `leave`, and stops it,
+    /// as Ctrl+C would, once `after` files are written: late enough to pass a checkpoint.
+    pub fn stopUpdateLeaving(allocator: std.mem.Allocator, io: std.Io, delta_path: []const u8, directory: []const u8, leave: []const []const u8, after: usize) !void {
+        const fs = @import("core/fs.zig");
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var install = try std.Io.Dir.cwd().openDir(io, directory, .{ .access_sub_paths = true, .iterate = true });
+        defer install.close(io);
+        var container = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(delta_path) orelse ".", .{});
+        defer container.close(io);
+        var package = try fs.openReadContentAuthority(io, container, std.fs.path.basename(delta_path));
+        defer package.close(io);
+        var opened = try ziff_file.openFile(arena.allocator(), io, package);
+        defer opened.deinit();
+        const Stop = struct {
+            seen: usize = 0,
+            limit: usize,
+            fn event(context: ?*anyopaque, name: []const u8, _: u64) !void {
+                const self: *@This() = @ptrCast(@alignCast(context.?));
+                if (!std.mem.eql(u8, name, "output-synced")) return;
+                self.seen += 1;
+                if (self.seen == self.limit) interrupt.request();
+            }
+        };
+        var stop: Stop = .{ .limit = after };
+        defer interrupt.reset();
+        if (inplace.run(arena.allocator(), io, package, &opened, install, .{ .event = Stop.event, .event_context = &stop, .leave = leave })) |_| {
             return error.UpdateNotStopped;
         } else |err| if (err != error.Interrupted) return err;
     }
@@ -1190,9 +1220,98 @@ test "a file left by an earlier step counts as old even when its size fits" {
 
     const after = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game, .earlier = &.{.{ .delta_path = step1, .leave = &.{"s"} }} });
     try std.testing.expectEqual(ZiffCantReason.different_version, findCant(after, "s").?.reason);
-    // The same from a list kept across a stop, in any letter case and either slash.
-    const known = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game, .known_old = &.{"S"} });
-    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(known, "s").?.reason);
+}
+
+/// Applies `delta_path` to `game` leaving `leave`, answering nothing.
+fn applyLeaving(s: Scene, delta_path: []const u8, game: []const u8, leave: []const []const u8) !void {
+    var script: ScriptedPrompter = .{ .answers = &.{} };
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    try applyDelta(s.a, s.io, .{ .delta_path = delta_path, .directory_path = game, .options = .{ .force = true, .verify = true }, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer, .leave = leave });
+}
+
+test "a stop past a left file's turn is listed again, and the update finishes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    var files: std.ArrayList(testing.Changed) = .empty;
+    const crash_old = try repeated(a, "crash handler, version one\n", 700);
+    try files.append(a, .{ .path = "UnityCrashHandler64.exe", .old = crash_old, .new = try std.mem.concat(a, u8, &.{ crash_old, "v2" }) });
+    for (0..80) |number| {
+        const name = try std.fmt.allocPrint(a, "data/g{d:0>3}", .{number});
+        const old = try repeated(a, try std.fmt.allocPrint(a, "{s} line\n", .{name}), 700);
+        try s.put(try std.fmt.allocPrint(a, "game/{s}", .{name}), old);
+        try files.append(a, .{ .path = name, .old = old, .new = try std.mem.concat(a, u8, &.{ old, "v2" }) });
+    }
+    const update = try sceneStep(s, "update.ziff", files.items);
+    const game = try s.path("game");
+    try testing.stopUpdateLeaving(a, s.io, update, game, &.{"UnityCrashHandler64.exe"}, 60);
+    try std.testing.expect(try unfinishedUpdate(s.io, game));
+
+    // The check still lists it, past `next` though it is.
+    const found = try checkZiff(a, s.io, .{ .delta_path = update, .directory_path = game });
+    try std.testing.expectEqual(ZiffCantReason.missing, findCant(found, "UnityCrashHandler64.exe").?.reason);
+    // Even told nothing, the apply remembers it and finishes.
+    try applyLeaving(s, update, game, &.{});
+    try std.testing.expect(!try unfinishedUpdate(s.io, game));
+}
+
+test "files left stay known to later updates, while they're as they were" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const long = try repeated(a, "sound bank line\n", 700);
+    const short = try repeated(a, "sound bank line\n", 300);
+    const step1 = try sceneStep(s, "step1.ziff", &.{.{ .path = "s", .old = long, .new = try std.mem.concat(a, u8, &.{ long, "v2" }) }});
+    const step2 = try sceneStep(s, "step2.ziff", &.{.{ .path = "s", .old = short, .new = try std.mem.concat(a, u8, &.{ short, "v3" }) }});
+    try s.put("game/s", try repeated(a, "sound bank line\n", 400));
+    const game = try s.path("game");
+    try applyLeaving(s, step1, game, &.{"s"});
+
+    // It fits by size, but it was left, so it's listed rather than patched.
+    const found = try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game });
+    try std.testing.expectEqual(ZiffCantReason.different_version, findCant(found, "s").?.reason);
+
+    // Someone replaced it since: it no longer counts.
+    try s.put("game/s", try repeated(a, "sound bank line\n", 500));
+    try std.testing.expectEqual(@as(usize, 0), (try checkZiff(a, s.io, .{ .delta_path = step2, .directory_path = game })).cant.len);
+}
+
+test "an update that writes a left file whole clears it, and one declined doesn't" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try Scene.init(a, &tmp);
+    const long = try repeated(a, "sound bank line\n", 700);
+    const whole = try noise(a, 21, 30000);
+    const other = try repeated(a, "another file\n", 700);
+    const step1 = try sceneStep(s, "step1.ziff", &.{.{ .path = "s", .old = long, .new = try std.mem.concat(a, u8, &.{ long, "v2" }) }});
+    const step2 = try sceneStep(s, "step2.ziff", &.{
+        .{ .path = "s", .old = null, .new = whole },
+        .{ .path = "other", .old = other, .new = try std.mem.concat(a, u8, &.{ other, "v3" }) },
+    });
+    const step3 = try sceneStep(s, "step3.ziff", &.{.{ .path = "s", .old = whole, .new = try std.mem.concat(a, u8, &.{ whole, "v4" }) }});
+    try s.put("game/s", "too short");
+    try s.put("game/other", other);
+    const game = try s.path("game");
+    try applyLeaving(s, step1, game, &.{"s"});
+
+    // A no at "Continue?" changes nothing, so the file still counts as left.
+    var declining: ScriptedPrompter = .{ .answers = &.{.{ .yes_no = false }} };
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    _ = applyDelta(a, s.io, .{ .delta_path = step2, .directory_path = game, .options = .{ .force = true }, .prompter = declining.prompter(), .out = &output.writer }) catch {};
+    try std.testing.expect(findCant(try checkZiff(a, s.io, .{ .delta_path = step3, .directory_path = game }), "s") != null);
+
+    try applyLeaving(s, step2, game, &.{});
+    try std.testing.expectEqualStrings(whole, try s.read("game/s"));
+    try std.testing.expectEqual(@as(usize, 0), (try checkZiff(a, s.io, .{ .delta_path = step3, .directory_path = game })).cant.len);
 }
 
 test "a later step that writes a left file whole fixes it" {

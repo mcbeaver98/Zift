@@ -316,10 +316,45 @@ const Context = struct {
         try c.syncDir(c.work);
         try c.event("journal-directory-synced");
     }
+    /// Records which files hold old content from here on, before any file is written: what was
+    /// recorded and still is (`keep_changed`: on a resume, whatever has happened to them since),
+    /// without those this package writes, plus those it leaves.
+    fn saveLeft(c: *Context, recorded: []const Left, keep_changed: bool) !void {
+        var entries: std.ArrayList(Left) = .empty;
+        for (recorded) |entry| {
+            if (try c.writes(entry.path)) continue;
+            if (!keep_changed and !try entry.unchanged(c.io, c.root)) continue;
+            try entries.append(c.a, entry);
+        }
+        for (c.left_files, 0..) |left, index| {
+            if (!left) continue;
+            const path = c.directory.files[index].path;
+            for (entries.items) |entry| {
+                if (std.mem.eql(u8, entry.path, path)) break;
+            } else {
+                const seen = try observe(c.io, c.root, path);
+                try entries.append(c.a, .{ .path = path, .size = if (seen) |found| found.size else null });
+            }
+        }
+        if (entries.items.len == 0 and recorded.len == 0) return;
+        try writeLeft(c.a, c.io, c.work, entries.items);
+        try c.syncDir(c.work);
+    }
+    /// Whether this package writes `path`, leaving aside what it leaves as it is.
+    fn writes(c: *Context, path: []const u8) !bool {
+        const wanted = try View.key(c.a, path);
+        for (c.directory.ops) |op| {
+            if (op.kind == .keep or c.left_files[op.target]) continue;
+            if (std.mem.eql(u8, wanted, try View.key(c.a, c.directory.files[op.target].path))) return true;
+        }
+        return false;
+    }
     fn workspaceContents(c: *Context, allowed_files: u64, remove_artifacts: bool) !void {
         var iterator = c.work.iterate();
         while (try iterator.next(c.io)) |entry| {
-            if (std.mem.eql(u8, entry.name, "state") or std.mem.eql(u8, entry.name, "lock") or std.mem.eql(u8, entry.name, "state.part")) {
+            if (std.mem.eql(u8, entry.name, "state") or std.mem.eql(u8, entry.name, "lock") or std.mem.eql(u8, entry.name, "state.part") or
+                std.mem.eql(u8, entry.name, left_name) or std.mem.eql(u8, entry.name, left_part_name))
+            {
                 const stat = try c.work.statFile(c.io, entry.name, .{ .follow_symlinks = false });
                 if (stat.kind != .file or stat.nlink != 1) return error.UnknownInplaceWorkspaceObject;
                 if (remove_artifacts and std.mem.eql(u8, entry.name, "state.part")) {
@@ -1779,7 +1814,7 @@ test "an apply leaving files that stops is listed again by the check" {
     try std.testing.expectError(error.Interrupted, run(a, io, package, &opened, root, .{ .leave = &.{"m"}, .event = Stop.event }));
     interrupt.reset();
     try std.testing.expect(try unfinished(io, root));
-    const view = try View.init(a, &.{});
+    const view = try View.init(a, io, root);
     const again = try check(a, io, package, &opened, root, &view);
     try std.testing.expectEqual(@as(usize, 1), again.cant.len);
     try std.testing.expectEqualStrings("m", again.cant[0].path);
@@ -1797,7 +1832,8 @@ test "View removes files an earlier step removes" {
     try tmp.dir.writeFile(io, .{ .sub_path = "kept", .data = "still here" });
     var files = [_]ziff.FileEntry{.{ .path = "gone", .size = 10, .digest = ids.Digest.of("x") }};
     var removed = [_][]const u8{"gone"};
-    var view = try View.init(a, &.{"gone"});
+    var view = try View.init(a, io, tmp.dir);
+    try view.old.put(a, "gone", {});
     try std.testing.expect(try view.isOld("GONE"));
     try view.after(.{ .files = &files, .ops = &.{}, .units = &.{}, .sources = &.{}, .removed = &removed }, &.{});
 
@@ -2444,6 +2480,68 @@ fn peakExtra(a: std.mem.Allocator, directory: ziff.Directory, plan: plan_mod.Pla
 /// A file's size and number of names (hard links).
 const Observed = struct { size: u64, links: u64 };
 
+/// `.zift-work/left`: the files an update left as they were, which hold old content until an
+/// update writes them, one `<size or ->\t<path>` a line. It outlives the update that wrote it, so
+/// a later one, or a resume, knows them. It's only read here: a file that can't be read is no news.
+const left_name = "left";
+const left_part_name = "left.part";
+
+const Left = struct {
+    path: []const u8,
+    /// Its size when it was left; null when it wasn't there.
+    size: ?u64,
+
+    /// Whether the file is still as it was left, so it still counts: someone may have replaced it.
+    fn unchanged(self: Left, io: std.Io, root: std.Io.Dir) !bool {
+        const seen = try observe(io, root, self.path);
+        if (seen) |found| return self.size != null and self.size.? == found.size;
+        return self.size == null;
+    }
+};
+
+fn readLeft(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir) ![]const Left {
+    const text = root.readFileAlloc(io, work_name ++ "/" ++ left_name, a, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
+    var entries: std.ArrayList(Left) = .empty;
+    var rows = std.mem.tokenizeScalar(u8, text, '\n');
+    while (rows.next()) |line| {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        const size: ?u64 = if (std.mem.eql(u8, line[0..tab], "-")) null else std.fmt.parseInt(u64, line[0..tab], 10) catch continue;
+        try entries.append(a, .{ .path = line[tab + 1 ..], .size = size });
+    }
+    return entries.items;
+}
+
+/// Replaces the record, which is never half-written.
+fn writeLeft(a: std.mem.Allocator, io: std.Io, work: std.Io.Dir, entries: []const Left) !void {
+    var text: std.Io.Writer.Allocating = .init(a);
+    for (entries) |entry| {
+        if (entry.size) |size| try text.writer.print("{d}", .{size}) else try text.writer.writeByte('-');
+        try text.writer.print("\t{s}\n", .{entry.path});
+    }
+    var part = try work.createFile(io, left_part_name, .{ .truncate = true });
+    var part_closed = false;
+    defer if (!part_closed) part.close(io);
+    try part.writePositionalAll(io, text.written(), 0);
+    try part.sync(io);
+    // windows: closed handle required for this private-file rename
+    part.close(io);
+    part_closed = true;
+    try std.Io.Dir.rename(work, left_part_name, work, left_name, io);
+}
+
+/// Marks what `entries` names among `directory`'s targets, written or kept, as left.
+fn markLeft(a: std.mem.Allocator, directory: ziff.Directory, entries: []const Left, left_files: []bool) !void {
+    if (entries.len == 0) return;
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    for (entries) |entry| try names.put(a, try View.key(a, entry.path), {});
+    for (directory.ops) |op| {
+        if (names.contains(try View.key(a, directory.files[op.target].path))) left_files[op.target] = true;
+    }
+}
+
 /// The folder as earlier updates would leave it, for `check`: what they write or remove, and the
 /// files known to hold old content, whatever their size. Paths match with either slash and in any
 /// letter case. Allocates with `a` and frees nothing: give it an arena.
@@ -2455,9 +2553,12 @@ pub const View = struct {
     /// Whether an earlier update is in the picture, so `.zift-work` isn't this update's.
     later: bool = false,
 
-    pub fn init(a: std.mem.Allocator, known_old: []const []const u8) !View {
+    /// Starts from `root` as it is: the files an update left, while they're still as they were.
+    pub fn init(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir) !View {
         var view: View = .{ .a = a };
-        for (known_old) |path| try view.old.put(a, try key(a, path), {});
+        for (try readLeft(a, io, root)) |entry| {
+            if (try entry.unchanged(io, root)) try view.old.put(a, try key(a, entry.path), {});
+        }
         return view;
     }
 
@@ -2567,9 +2668,11 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, ope
     const buffer = try a.alloc(u8, 1024 * 1024);
     const final = try a.alloc(bool, directory.units.len);
     @memset(final, false);
-    // Units before `next` were finished and made durable by the stopped apply.
+    // Units before `next` were finished and made durable by the stopped apply, except that a left
+    // file's unit counts as finished without having been written.
     if (work != null) for (directory.units, 0..) |unit, index| {
-        final[index] = index < next or try targetFinal(io, root, directory.files[unit.target], buffer);
+        const file = directory.files[unit.target];
+        final[index] = (index < next and !try view.isOld(file.path)) or try targetFinal(io, root, file, buffer);
     };
 
     // Why each source can't give its old content, if it can't.
@@ -2769,6 +2872,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
     } else {
         try context.workspaceContents(0, false);
     }
+    // On a resume, what this package was left to leave still is, told again or not.
+    const recorded = try readLeft(a, io, root);
+    if (!fresh_run) try markLeft(a, opened.directory, recorded, left_files);
     if (fresh_run) try context.checkFresh();
     context.stats.estimated_extra_bytes = try context.estimateExtra();
     if (options.available_space) |available| {
@@ -2788,7 +2894,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, package: std.Io.File, opene
     }
     if (fresh_run) {
         if (previous) |state| try context.workspaceContents(state.files, true);
+        try context.saveLeft(recorded, false);
         try context.checkpoint();
+    } else if (!context.state.complete) {
+        try context.saveLeft(recorded, true);
     }
     if (options.progress) |progress| {
         var bytes: u64 = 0;
