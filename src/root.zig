@@ -55,6 +55,16 @@ pub fn initConsole(io: std.Io, file: std.Io.File, writer: *std.Io.Writer, no_col
     ui.initStream(io, file, writer, no_color);
 }
 
+/// One progress display's numbers (bytes and files, done and in all), for a front end that
+/// draws its own progress. A total of 0 means not known.
+pub const ProgressReport = ui.ProgressReport;
+/// Where `watchProgress` sends a writer's progress numbers.
+pub const ProgressWatch = ui.ProgressWatch;
+/// Every progress display Zift draws on a writer also reports its numbers to a watcher; its
+/// text is drawn exactly as before. Null stops it. Up to 4 writers at once
+/// (`error.TooManyWatched`). Call it before an operation starts or after it ends, never during one.
+pub const watchProgress = ui.watchProgress;
+
 /// The software and version installed in `directory`, if Zift recognizes it.
 /// The version is allocated with `allocator`.
 pub fn detectIdentity(allocator: std.mem.Allocator, io: std.Io, directory: []const u8) !?Identity {
@@ -697,6 +707,40 @@ test "the testing helpers make a ZIP and a .ziff that update a fake client's ver
     try applyDelta(allocator, io, .{ .delta_path = ziff_path, .directory_path = game, .options = .{}, .assume_yes = true, .prompter = script.prompter(), .out = &output.writer });
     try std.testing.expectEqualStrings("CNBetaWin3.3.4", (try detectIdentity(allocator, io, game)).?.version);
     _ = try std.Io.Dir.cwd().statFile(io, try std.fs.path.join(allocator, &.{ game, "ZenlessZoneZeroBeta.exe" }), .{});
+}
+
+test "unpacking a zip reports its files to a watcher" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const zip_path = try std.fs.path.join(allocator, &.{ root, "client.zip" });
+    const contents = [_]testing.File{
+        .{ .path = "ZenlessZoneZeroBeta.exe", .data = "exe" },
+        .{ .path = "ZenlessZoneZeroBeta_Data/resources.assets", .data = "app_version {\"DispatchVersion\":\"CNBetaWin3.3.3\"}" },
+    };
+    try testing.writeZip(allocator, io, zip_path, &contents);
+    const Watcher = struct {
+        latest: ?ProgressReport = null,
+        fn record(context: ?*anyopaque, numbers: ProgressReport) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.latest = numbers;
+        }
+    };
+    var watcher: Watcher = .{};
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try watchProgress(&output.writer, .{ .context = &watcher, .report = Watcher.record });
+    defer watchProgress(&output.writer, null) catch unreachable;
+    try extractArchive(allocator, io, .{ .archive_path = zip_path, .destination = try std.fs.path.join(allocator, &.{ root, "game" }), .out = &output.writer });
+    const latest = watcher.latest.?;
+    try std.testing.expectEqualStrings("Unpacking", latest.label);
+    try std.testing.expectEqual(@as(u64, 2), latest.total_files);
+    try std.testing.expectEqual(@as(u64, 2), latest.done_files);
+    try std.testing.expect(latest.ended);
+    try std.testing.expectEqual(@as(u64, contents[0].data.len + contents[1].data.len), latest.total_bytes);
 }
 
 test "verify reports missing and changed files, and removes nothing" {

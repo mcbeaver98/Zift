@@ -39,6 +39,58 @@ fn liveProgress(w: *std.Io.Writer) bool {
     return streamState(w).live;
 }
 
+/// One progress display's numbers, for a front end that draws its own. A total of 0 means
+/// not known (an indeterminate display reports 0 for both totals).
+pub const ProgressReport = struct {
+    /// The display's own label: "Applying", "Checking", "Verifying", "Unpacking", "Cleaning"...
+    label: []const u8,
+    done_bytes: u64,
+    total_bytes: u64,
+    done_files: u64,
+    total_files: u64,
+    /// The display has ended (finished, failed or stopped): its last report.
+    ended: bool,
+};
+
+pub const ProgressWatch = struct {
+    context: ?*anyopaque,
+    /// Called on the thread doing the work, which for some operations is one of Zift's own,
+    /// never twice at once for one display. Must not call into Zift.
+    report: *const fn (context: ?*anyopaque, report: ProgressReport) void,
+};
+
+const WatchedWriter = struct { writer: *std.Io.Writer, watch: ProgressWatch };
+
+/// Like `streams`, read while operations run and changed only between them.
+var watches: [4]?WatchedWriter = @splat(null);
+
+/// Every progress display Zift draws on `writer` also reports its numbers to `watch`; its text
+/// is drawn exactly as before. Null stops it. Up to 4 writers at once. Call it before an
+/// operation starts or after it ends, never during one.
+pub fn watchProgress(writer: *std.Io.Writer, watch: ?ProgressWatch) error{TooManyWatched}!void {
+    for (&watches) |*entry| {
+        if (entry.*) |*existing| if (existing.writer == writer) {
+            if (watch) |replacement| existing.watch = replacement else entry.* = null;
+            return;
+        };
+    }
+    const added = watch orelse return;
+    for (&watches) |*entry| {
+        if (entry.* == null) {
+            entry.* = .{ .writer = writer, .watch = added };
+            return;
+        }
+    }
+    return error.TooManyWatched;
+}
+
+fn watchOf(w: *std.Io.Writer) ?ProgressWatch {
+    for (watches) |entry| {
+        if (entry) |watched| if (watched.writer == w) return watched.watch;
+    }
+    return null;
+}
+
 fn setColor(w: *std.Io.Writer, color: std.Io.Terminal.Color) !void {
     var terminal: std.Io.Terminal = .{ .writer = w, .mode = streamState(w).mode };
     try terminal.setColor(color);
@@ -186,6 +238,7 @@ pub const Progress = struct {
     last_draw_files: usize = 0,
     start_ns: i96 = 0,
     last_pulse_ns: i96 = 0,
+    last_report_ns: i96 = 0,
     started: bool = false,
     operation: ?*Operation = null,
     committed_bytes: u64 = 0,
@@ -207,6 +260,7 @@ pub const Progress = struct {
             operation.overall.item_label = self.item_label;
             operation.overall.byte_columns = self.byte_columns;
             operation.overall.label_columns = @max(operation.overall.label_columns, self.label_columns);
+            operation.sendReport(.running);
             operation.refresh();
             operation.mutex.unlock(self.io);
             self.started = true;
@@ -216,6 +270,7 @@ pub const Progress = struct {
         self.start_ns = now;
         self.last_pulse_ns = now;
         self.started = true;
+        self.sendReport(false);
         if (liveProgress(self.writer)) {
             try self.draw(now);
         } else {
@@ -257,6 +312,7 @@ pub const Progress = struct {
             creation.advanceWork(count, 0);
             return;
         }
+        self.sendBusyReport();
         if (!self.started or !liveProgress(self.writer)) return;
         if (self.total_bytes > 0 or self.indeterminate or self.show_speed) {
             const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
@@ -276,6 +332,7 @@ pub const Progress = struct {
     pub fn completeBytes(self: *Progress, count: u64) !void {
         try interrupt.check();
         self.done_bytes +|= count;
+        self.sendBusyReport();
         if (!self.started or !liveProgress(self.writer)) return;
         const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         try self.draw(now);
@@ -290,6 +347,7 @@ pub const Progress = struct {
             self.committed_bytes = self.done_bytes;
             return;
         }
+        self.sendBusyReport();
         if (!self.started or !liveProgress(self.writer)) return;
         if (self.indeterminate) {
             try self.pulse();
@@ -321,6 +379,7 @@ pub const Progress = struct {
         }
         if (self.total_bytes > 0) self.done_bytes = self.total_bytes;
         if (self.total_files > 0) self.done_files = self.total_files;
+        self.sendReport(true);
         try self.drawFinal();
         try self.writer.writeByte('\n');
         try self.writer.flush();
@@ -333,8 +392,40 @@ pub const Progress = struct {
             self.started = false;
             return;
         }
+        if (self.started) self.sendReport(true);
         self.breakLine();
         self.started = false;
+    }
+
+    /// This display's numbers for a watcher (`watchProgress`). Totals are 0 while indeterminate.
+    fn reportNumbers(self: Progress, ended: bool) ProgressReport {
+        return .{
+            .label = self.label,
+            .done_bytes = self.done_bytes,
+            .total_bytes = if (self.indeterminate) 0 else self.total_bytes,
+            .done_files = self.done_files,
+            .total_files = if (self.indeterminate) 0 else self.total_files,
+            .ended = ended,
+        };
+    }
+
+    /// Reports to the writer's watcher now: at the start and the end. A display that belongs
+    /// to an `Operation` doesn't report; the operation reports its overall row.
+    fn sendReport(self: *Progress, ended: bool) void {
+        if (self.operation != null) return;
+        const watch = watchOf(self.writer) orelse return;
+        self.last_report_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+        watch.report(watch.context, self.reportNumbers(ended));
+    }
+
+    /// Reports in between, at most once per `pulse_ns`.
+    fn sendBusyReport(self: *Progress) void {
+        if (self.operation != null or !self.started) return;
+        const watch = watchOf(self.writer) orelse return;
+        const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+        if (now - self.last_report_ns < pulse_ns) return;
+        self.last_report_ns = now;
+        watch.report(watch.context, self.reportNumbers(false));
     }
 
     pub fn breakLine(self: *Progress) void {
@@ -551,6 +642,7 @@ pub const Operation = struct {
     started: bool = false,
     drawn_rows: u2 = 0,
     last_draw_ns: i96 = 0,
+    last_report_ns: i96 = 0,
 
     pub fn start(self: *Operation, label: []const u8) void {
         const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
@@ -559,6 +651,9 @@ pub const Operation = struct {
         self.stopped = .unset;
         self.drawn_rows = 0;
         self.started = true;
+        self.mutex.lockUncancelable(self.io);
+        self.sendReport(.running);
+        self.mutex.unlock(self.io);
         if (!liveProgress(self.writer)) {
             self.writer.print("{s}...\n", .{if (std.mem.eql(u8, label, "Creating")) "Creating delta" else label}) catch {};
             self.writer.flush() catch {};
@@ -574,6 +669,7 @@ pub const Operation = struct {
         self.overall.total_bytes = byte_count;
         self.overall.total_files = file_count;
         self.overall.indeterminate = false;
+        if (self.started) self.sendReport(.running);
         self.refresh();
     }
 
@@ -605,6 +701,7 @@ pub const Operation = struct {
             work.activity_bytes +|= byte_count;
             work.done_files +|= file_count;
         }
+        self.sendBusyReport();
         self.refresh();
     }
 
@@ -636,6 +733,7 @@ pub const Operation = struct {
         defer self.mutex.unlock(self.io);
         self.overall.done_bytes +|= byte_count;
         self.overall.done_files +|= file_count;
+        self.sendBusyReport();
         self.refresh();
     }
 
@@ -653,9 +751,35 @@ pub const Operation = struct {
         if (self.renderer) |renderer| renderer.join();
         self.renderer = null;
         self.started = false;
+        self.mutex.lockUncancelable(self.io);
+        self.sendReport(if (finished) .finished else .stopped);
+        self.mutex.unlock(self.io);
         self.draw(finished) catch {};
         self.writer.writeByte('\n') catch {};
         self.writer.flush() catch {};
+    }
+
+    /// Reports the overall row to the writer's watcher now. Finished counts all of it done;
+    /// stopped keeps what was reached. The caller holds `mutex`.
+    fn sendReport(self: *Operation, moment: enum { running, finished, stopped }) void {
+        const watch = watchOf(self.writer) orelse return;
+        var numbers = self.overall.reportNumbers(moment != .running);
+        if (moment == .finished) {
+            if (numbers.total_bytes > 0) numbers.done_bytes = numbers.total_bytes;
+            if (numbers.total_files > 0) numbers.done_files = numbers.total_files;
+        }
+        self.last_report_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+        watch.report(watch.context, numbers);
+    }
+
+    /// Reports the overall row in between, at most once per `Progress.pulse_ns`. The caller holds `mutex`.
+    fn sendBusyReport(self: *Operation) void {
+        if (!self.started) return;
+        const watch = watchOf(self.writer) orelse return;
+        const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+        if (now - self.last_report_ns < Progress.pulse_ns) return;
+        self.last_report_ns = now;
+        watch.report(watch.context, self.overall.reportNumbers(false));
     }
 
     fn refresh(self: *Operation) void {
@@ -1417,4 +1541,198 @@ test "read progress preserves reader results and errors and only counts returned
     try std.testing.expectEqual(@as(usize, 2), try reading.reader().read(io, file, &buffer, 0));
     try std.testing.expectEqual(@as(u64, Progress.redraw_bytes + 2), progress.done_bytes);
     try std.testing.expectError(error.ReadFault, reading.reader().read(io, file, &buffer, 2));
+}
+
+/// Keeps a copy of every report it gets, for the watcher tests.
+const TestWatcher = struct {
+    reports: std.ArrayList(ProgressReport) = .empty,
+    out_of_memory: bool = false,
+
+    fn watch(self: *TestWatcher) ProgressWatch {
+        return .{ .context = self, .report = record };
+    }
+
+    fn record(context: ?*anyopaque, numbers: ProgressReport) void {
+        const self: *TestWatcher = @ptrCast(@alignCast(context.?));
+        self.reports.append(std.testing.allocator, numbers) catch {
+            self.out_of_memory = true;
+        };
+    }
+
+    fn deinit(self: *TestWatcher) void {
+        self.reports.deinit(std.testing.allocator);
+    }
+
+    fn last(self: TestWatcher) ProgressReport {
+        return self.reports.items[self.reports.items.len - 1];
+    }
+
+    fn endedCount(self: TestWatcher) usize {
+        var count: usize = 0;
+        for (self.reports.items) |item| {
+            if (item.ended) count += 1;
+        }
+        return count;
+    }
+};
+
+fn expectReport(expected: ProgressReport, actual: ProgressReport) !void {
+    try std.testing.expectEqualStrings(expected.label, actual.label);
+    try std.testing.expectEqual(expected.done_bytes, actual.done_bytes);
+    try std.testing.expectEqual(expected.total_bytes, actual.total_bytes);
+    try std.testing.expectEqual(expected.done_files, actual.done_files);
+    try std.testing.expectEqual(expected.total_files, actual.total_files);
+    try std.testing.expectEqual(expected.ended, actual.ended);
+}
+
+test "a watched display reports its numbers, and draws what it always drew" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var plain: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer plain.deinit();
+    var watched_output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer watched_output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&watched_output.writer, watcher.watch());
+    defer watchProgress(&watched_output.writer, null) catch unreachable;
+
+    for ([_]*std.Io.Writer{ &plain.writer, &watched_output.writer }) |writer| {
+        var progress: Progress = .{ .io = std.testing.io, .writer = writer, .label = "Verifying", .total_bytes = 300, .total_files = 3 };
+        try progress.start();
+        for (0..3) |_| try progress.addBytes(100);
+        for (0..3) |_| try progress.finishFile();
+        try progress.finish();
+    }
+    try std.testing.expectEqualStrings(plain.written(), watched_output.written());
+    try std.testing.expect(!watcher.out_of_memory);
+    try std.testing.expect(watcher.reports.items.len >= 2);
+    try expectReport(.{ .label = "Verifying", .done_bytes = 0, .total_bytes = 300, .done_files = 0, .total_files = 3, .ended = false }, watcher.reports.items[0]);
+    try expectReport(.{ .label = "Verifying", .done_bytes = 300, .total_bytes = 300, .done_files = 3, .total_files = 3, .ended = true }, watcher.last());
+    try std.testing.expectEqual(@as(usize, 1), watcher.endedCount());
+    for (watcher.reports.items[1..], watcher.reports.items[0 .. watcher.reports.items.len - 1]) |later, earlier| {
+        try std.testing.expect(later.done_bytes >= earlier.done_bytes);
+    }
+}
+
+test "an aborted display reports that it ended" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&output.writer, watcher.watch());
+    defer watchProgress(&output.writer, null) catch unreachable;
+
+    var progress: Progress = .{ .io = std.testing.io, .writer = &output.writer, .label = "Unpacking", .total_bytes = 100 };
+    try progress.start();
+    try progress.addBytes(40);
+    progress.abort();
+    progress.abort();
+    try expectReport(.{ .label = "Unpacking", .done_bytes = 40, .total_bytes = 100, .done_files = 0, .total_files = 0, .ended = true }, watcher.last());
+    try std.testing.expectEqual(@as(usize, 1), watcher.endedCount());
+}
+
+test "an operation reports its overall numbers" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&output.writer, watcher.watch());
+    defer watchProgress(&output.writer, null) catch unreachable;
+
+    var operation: Operation = .{ .io = std.testing.io, .writer = &output.writer };
+    defer operation.stop();
+    var progress: Progress = .{ .io = std.testing.io, .writer = &output.writer, .label = "Applying", .operation = &operation };
+    try progress.start();
+    operation.totals(100, 2);
+    operation.complete(60, 1);
+    operation.complete(40, 1);
+    operation.finish();
+
+    const first = watcher.reports.items[0];
+    try std.testing.expectEqualStrings("Applying", first.label);
+    try std.testing.expectEqual(@as(u64, 0), first.total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), first.total_files);
+    const with_totals = for (watcher.reports.items) |item| {
+        if (item.total_bytes == 100 and item.total_files == 2) break true;
+    } else false;
+    try std.testing.expect(with_totals);
+    try expectReport(.{ .label = "Applying", .done_bytes = 100, .total_bytes = 100, .done_files = 2, .total_files = 2, .ended = true }, watcher.last());
+    try std.testing.expectEqual(@as(usize, 1), watcher.endedCount());
+}
+
+test "an indeterminate display reports no totals" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&output.writer, watcher.watch());
+    defer watchProgress(&output.writer, null) catch unreachable;
+
+    var progress: Progress = .{ .io = std.testing.io, .writer = &output.writer, .label = "Unpacking", .indeterminate = true, .total_bytes = 500 };
+    try progress.start();
+    try progress.addBytes(200);
+    try progress.finishFile();
+    try progress.finish();
+    try std.testing.expect(watcher.reports.items.len >= 2);
+    for (watcher.reports.items) |item| {
+        try std.testing.expectEqualStrings("Unpacking", item.label);
+        try std.testing.expectEqual(@as(u64, 0), item.total_bytes);
+        try std.testing.expectEqual(@as(u64, 0), item.total_files);
+    }
+    try std.testing.expect(watcher.last().ended);
+}
+
+test "a busy display reports at most every 100 ms" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&output.writer, watcher.watch());
+    defer watchProgress(&output.writer, null) catch unreachable;
+
+    var progress: Progress = .{ .io = std.testing.io, .writer = &output.writer, .label = "Unpacking", .total_bytes = 10_000 };
+    try progress.start();
+    for (0..10_000) |_| try progress.addBytes(1);
+    try progress.finish();
+    try std.testing.expect(watcher.reports.items.len < 50);
+    try std.testing.expectEqual(@as(u64, 10_000), watcher.last().done_bytes);
+    try std.testing.expect(watcher.last().ended);
+}
+
+test "a watch stops when asked, and a fifth writer is refused" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var outputs: [5]std.Io.Writer.Allocating = undefined;
+    for (&outputs) |*output| output.* = .init(std.testing.allocator);
+    defer for (&outputs) |*output| output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+
+    try watchProgress(&outputs[0].writer, watcher.watch());
+    try watchProgress(&outputs[0].writer, null);
+    var progress: Progress = .{ .io = std.testing.io, .writer = &outputs[0].writer, .label = "Checking", .total_files = 1 };
+    try progress.start();
+    try progress.finishFile();
+    try progress.finish();
+    try std.testing.expectEqual(@as(usize, 0), watcher.reports.items.len);
+
+    defer for (outputs[0..4]) |*output| watchProgress(&output.writer, null) catch unreachable;
+    for (outputs[0..4]) |*output| try watchProgress(&output.writer, watcher.watch());
+    try std.testing.expectError(error.TooManyWatched, watchProgress(&outputs[4].writer, watcher.watch()));
+    try watchProgress(&outputs[0].writer, watcher.watch());
 }
