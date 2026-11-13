@@ -194,7 +194,7 @@ fn askBackupFolder(
     while (true) {
         const raw = switch (try prompter.choose("Backup folder", &.{ suggestion, "Another folder...", "Skip the backup" }, 0)) {
             0 => suggestion,
-            1 => try prompter.text("Type or drag the backup folder here", null),
+            1 => try prompter.path("Type or drag the backup folder here", null, .{ .kind = .folder }),
             else => return null,
         };
         if (try checkBackupFolder(allocator, io, directory_path, raw, out)) |dest| return dest;
@@ -1219,4 +1219,55 @@ test "the first Backup folder question can use the suggested folder" {
     const copied = try tmp.dir.readFileAlloc(io, "install (source backup)/old.txt", allocator, .limited(64));
     defer allocator.free(copied);
     try std.testing.expectEqualStrings("before", copied);
+}
+
+test "the typed backup folder question asks for a folder" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "install", .default_dir);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths = try TestPaths.init(arena, &tmp);
+
+    const Recorder = struct {
+        folder: []const u8,
+        path_calls: usize = 0,
+        label: []const u8 = "",
+        default: ?[]const u8 = null,
+        hint: prompter_mod.PathHint = .{ .kind = .file },
+
+        const vtable: Prompter.VTable = .{ .yesNo = yesNo, .choose = choose, .text = text, .toggles = toggles, .path = path };
+        fn yesNo(_: ?*anyopaque, _: []const u8, _: bool) anyerror!bool {
+            return error.UnexpectedPrompt;
+        }
+        fn choose(_: ?*anyopaque, _: []const u8, _: []const []const u8, _: usize) anyerror!usize {
+            return 1;
+        }
+        fn text(_: ?*anyopaque, _: []const u8, _: ?[]const u8) anyerror![]const u8 {
+            return error.UnexpectedPrompt;
+        }
+        fn toggles(_: ?*anyopaque, _: []const u8, _: []prompter_mod.ToggleItem) anyerror!void {
+            return error.UnexpectedPrompt;
+        }
+        fn path(context: ?*anyopaque, label: []const u8, default: ?[]const u8, hint: prompter_mod.PathHint) anyerror![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.path_calls += 1;
+            self.label = label;
+            self.default = default;
+            self.hint = hint;
+            return self.folder;
+        }
+    };
+    var recorder: Recorder = .{ .folder = paths.backup };
+    const p: Prompter = .{ .context = &recorder, .vtable = &Recorder.vtable };
+    var output: std.Io.Writer.Allocating = .init(arena);
+    const got = try askBackupFolder(arena, io, p, &output.writer, paths.install, "1.0");
+    try std.testing.expect(got != null);
+    try std.testing.expectEqual(@as(usize, 1), recorder.path_calls);
+    try std.testing.expectEqualStrings("Type or drag the backup folder here", recorder.label);
+    try std.testing.expect(recorder.default == null);
+    try std.testing.expectEqual(prompter_mod.PathKind.folder, recorder.hint.kind);
+    try std.testing.expect(std.mem.endsWith(u8, got.?, "backup"));
 }

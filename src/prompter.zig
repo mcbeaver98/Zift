@@ -9,6 +9,14 @@ pub const ToggleItem = struct {
     checked: bool,
 };
 
+pub const PathKind = enum { file, folder };
+
+pub const PathHint = struct {
+    kind: PathKind,
+    /// For a file: the endings that fit, lowercase with the dot (".ziff", ".tar.zst"). Empty: any.
+    types: []const []const u8 = &.{},
+};
+
 pub const Prompter = struct {
     context: ?*anyopaque,
     vtable: *const VTable,
@@ -18,6 +26,7 @@ pub const Prompter = struct {
         choose: *const fn (context: ?*anyopaque, label: []const u8, choices: []const []const u8, default: usize) anyerror!usize,
         text: *const fn (context: ?*anyopaque, label: []const u8, default: ?[]const u8) anyerror![]const u8,
         toggles: *const fn (context: ?*anyopaque, title: []const u8, items: []ToggleItem) anyerror!void,
+        path: ?*const fn (context: ?*anyopaque, label: []const u8, default: ?[]const u8, hint: PathHint) anyerror![]const u8 = null,
     };
 
     pub fn yesNo(self: Prompter, label: []const u8, default: bool) !bool {
@@ -33,6 +42,12 @@ pub const Prompter = struct {
     /// The answer lives as long as the front end's allocator.
     pub fn text(self: Prompter, label: []const u8, default: ?[]const u8) ![]const u8 {
         return self.vtable.text(self.context, label, default);
+    }
+
+    /// A text question whose answer is a path. A front end without `path` asks it as `text`.
+    pub fn path(self: Prompter, label: []const u8, default: ?[]const u8, hint: PathHint) ![]const u8 {
+        const ask = self.vtable.path orelse return self.vtable.text(self.context, label, default);
+        return ask(self.context, label, default, hint);
     }
 
     /// Lets the user tick and untick `items` in place, then returns.
@@ -135,4 +150,54 @@ test "confirm skips the question when assume_yes is set" {
     var no: Scripted = .{ .answers = &.{.{ .yes_no = false }} };
     try std.testing.expect(!try confirm(no.prompter(), &output.writer, false));
     try std.testing.expect(no.finished());
+}
+
+test "a path question is a text question to a front end that doesn't know paths" {
+    var script: Scripted = .{ .answers = &.{.{ .text = "D:\\Backup" }} };
+    const p = script.prompter();
+    try std.testing.expectEqualStrings("D:\\Backup", try p.path("Folder", null, .{ .kind = .folder }));
+    try std.testing.expect(script.finished());
+}
+
+test "a front end that knows paths gets the hint" {
+    const Knows = struct {
+        label: []const u8 = "",
+        default: ?[]const u8 = null,
+        hint: PathHint = .{ .kind = .folder },
+        text_called: bool = false,
+
+        const vtable: Prompter.VTable = .{ .yesNo = yesNo, .choose = choose, .text = text, .toggles = toggles, .path = path };
+        fn yesNo(_: ?*anyopaque, _: []const u8, _: bool) anyerror!bool {
+            return error.UnexpectedPrompt;
+        }
+        fn choose(_: ?*anyopaque, _: []const u8, _: []const []const u8, _: usize) anyerror!usize {
+            return error.UnexpectedPrompt;
+        }
+        fn text(context: ?*anyopaque, _: []const u8, _: ?[]const u8) anyerror![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.text_called = true;
+            return "";
+        }
+        fn toggles(_: ?*anyopaque, _: []const u8, _: []ToggleItem) anyerror!void {
+            return error.UnexpectedPrompt;
+        }
+        fn path(context: ?*anyopaque, label: []const u8, default: ?[]const u8, hint: PathHint) anyerror![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.label = label;
+            self.default = default;
+            self.hint = hint;
+            return "answer";
+        }
+    };
+    var knows: Knows = .{};
+    const p: Prompter = .{ .context = &knows, .vtable = &Knows.vtable };
+    const got = try p.path("Update file", "x", .{ .kind = .file, .types = &.{ ".ziff", ".zip" } });
+    try std.testing.expectEqualStrings("answer", got);
+    try std.testing.expectEqualStrings("Update file", knows.label);
+    try std.testing.expectEqualStrings("x", knows.default.?);
+    try std.testing.expectEqual(PathKind.file, knows.hint.kind);
+    try std.testing.expectEqual(@as(usize, 2), knows.hint.types.len);
+    try std.testing.expectEqualStrings(".ziff", knows.hint.types[0]);
+    try std.testing.expectEqualStrings(".zip", knows.hint.types[1]);
+    try std.testing.expect(!knows.text_called);
 }

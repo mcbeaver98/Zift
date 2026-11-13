@@ -22,6 +22,8 @@ const ziff_file = @import("format/ziff_file.zig");
 
 pub const Prompter = prompter.Prompter;
 pub const ToggleItem = prompter.ToggleItem;
+pub const PathKind = prompter.PathKind;
+pub const PathHint = prompter.PathHint;
 pub const ScriptedPrompter = prompter.Scripted;
 pub const TerminalPrompter = cli.TerminalPrompter;
 pub const ApplyOptions = apply_options.ApplyOptions;
