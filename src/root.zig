@@ -58,6 +58,8 @@ pub fn initConsole(io: std.Io, file: std.Io.File, writer: *std.Io.Writer, no_col
 /// One progress display's numbers (bytes and files, done and in all), for a front end that
 /// draws its own progress. A total of 0 means not known.
 pub const ProgressReport = ui.ProgressReport;
+/// What an operation is doing within its overall numbers; a `ProgressReport`'s `step`.
+pub const ProgressStep = ui.ProgressStep;
 /// Where `watchProgress` sends a writer's progress numbers.
 pub const ProgressWatch = ui.ProgressWatch;
 /// Every progress display Zift draws on a writer also reports its numbers to a watcher; its

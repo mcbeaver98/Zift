@@ -26,6 +26,7 @@ pub const Prompter = struct {
         choose: *const fn (context: ?*anyopaque, label: []const u8, choices: []const []const u8, default: usize) anyerror!usize,
         text: *const fn (context: ?*anyopaque, label: []const u8, default: ?[]const u8) anyerror![]const u8,
         toggles: *const fn (context: ?*anyopaque, title: []const u8, items: []ToggleItem) anyerror!void,
+        /// A text question whose answer is a path. Null: asked as `text`.
         path: ?*const fn (context: ?*anyopaque, label: []const u8, default: ?[]const u8, hint: PathHint) anyerror![]const u8 = null,
     };
 

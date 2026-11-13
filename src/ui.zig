@@ -50,12 +50,29 @@ pub const ProgressReport = struct {
     total_files: u64,
     /// The display has ended (finished, failed or stopped): its last report.
     ended: bool,
+    /// What an `Operation` is doing right now within its overall numbers; null for a plain
+    /// `Progress`, for an operation with no work row yet, and for the ended report.
+    step: ?ProgressStep = null,
+};
+
+/// What an operation is doing right now within its overall numbers ("Checking files", "Writing",
+/// "Verifying"...). Totals of 0 mean not known.
+pub const ProgressStep = struct {
+    /// Borrowed, like `ProgressReport.label`.
+    label: []const u8,
+    done_bytes: u64,
+    total_bytes: u64,
+    done_files: u64,
+    total_files: u64,
 };
 
 pub const ProgressWatch = struct {
     context: ?*anyopaque,
     /// Called on the thread doing the work, which for some operations is one of Zift's own,
-    /// never twice at once for one display. Must not call into Zift.
+    /// never twice at once for one display. It may run while the operation holds its own lock,
+    /// so it must return quickly and must not call into Zift. The report's `label` (and a
+    /// step's) is borrowed: valid only during the call. An operation's stages each end before
+    /// the next one starts.
     report: *const fn (context: ?*anyopaque, report: ProgressReport) void,
 };
 
@@ -240,6 +257,7 @@ pub const Progress = struct {
     last_pulse_ns: i96 = 0,
     last_report_ns: i96 = 0,
     started: bool = false,
+    end_reported: bool = false,
     operation: ?*Operation = null,
     committed_bytes: u64 = 0,
 
@@ -270,6 +288,7 @@ pub const Progress = struct {
         self.start_ns = now;
         self.last_pulse_ns = now;
         self.started = true;
+        self.end_reported = false;
         self.sendReport(false);
         if (liveProgress(self.writer)) {
             try self.draw(now);
@@ -413,6 +432,10 @@ pub const Progress = struct {
     /// to an `Operation` doesn't report; the operation reports its overall row.
     fn sendReport(self: *Progress, ended: bool) void {
         if (self.operation != null) return;
+        if (ended) {
+            if (self.end_reported) return;
+            self.end_reported = true;
+        }
         const watch = watchOf(self.writer) orelse return;
         self.last_report_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         watch.report(watch.context, self.reportNumbers(ended));
@@ -690,6 +713,7 @@ pub const Operation = struct {
             .item_label = if (byte_count == 0) "files" else null,
             .start_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds,
         };
+        if (self.started) self.sendReport(.running);
         if (first_work and self.started and liveProgress(self.writer)) self.draw(false) catch {} else self.refresh();
     }
 
@@ -768,8 +792,22 @@ pub const Operation = struct {
             if (numbers.total_bytes > 0) numbers.done_bytes = numbers.total_bytes;
             if (numbers.total_files > 0) numbers.done_files = numbers.total_files;
         }
+        if (moment == .running) numbers.step = self.stepNumbers();
         self.last_report_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         watch.report(watch.context, numbers);
+    }
+
+    /// The work row's numbers, if there is one. The caller holds `mutex`.
+    fn stepNumbers(self: *Operation) ?ProgressStep {
+        const work = self.work orelse return null;
+        const numbers = work.reportNumbers(false);
+        return .{
+            .label = numbers.label,
+            .done_bytes = numbers.done_bytes,
+            .total_bytes = numbers.total_bytes,
+            .done_files = numbers.done_files,
+            .total_files = numbers.total_files,
+        };
     }
 
     /// Reports the overall row in between, at most once per `Progress.pulse_ns`. The caller holds `mutex`.
@@ -779,7 +817,9 @@ pub const Operation = struct {
         const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         if (now - self.last_report_ns < Progress.pulse_ns) return;
         self.last_report_ns = now;
-        watch.report(watch.context, self.overall.reportNumbers(false));
+        var numbers = self.overall.reportNumbers(false);
+        numbers.step = self.stepNumbers();
+        watch.report(watch.context, numbers);
     }
 
     fn refresh(self: *Operation) void {
@@ -1732,7 +1772,117 @@ test "a watch stops when asked, and a fifth writer is refused" {
     try std.testing.expectEqual(@as(usize, 0), watcher.reports.items.len);
 
     defer for (outputs[0..4]) |*output| watchProgress(&output.writer, null) catch unreachable;
+    defer watchProgress(&outputs[4].writer, null) catch unreachable;
     for (outputs[0..4]) |*output| try watchProgress(&output.writer, watcher.watch());
     try std.testing.expectError(error.TooManyWatched, watchProgress(&outputs[4].writer, watcher.watch()));
     try watchProgress(&outputs[0].writer, watcher.watch());
+}
+
+test "an operation's step reaches the watcher" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&output.writer, watcher.watch());
+    defer watchProgress(&output.writer, null) catch unreachable;
+
+    var plain: Progress = .{ .io = std.testing.io, .writer = &output.writer, .label = "Unpacking", .total_bytes = 10 };
+    try plain.start();
+    try plain.finish();
+    for (watcher.reports.items) |item| try std.testing.expect(item.step == null);
+    watcher.reports.clearRetainingCapacity();
+
+    var operation: Operation = .{ .io = std.testing.io, .writer = &output.writer };
+    defer operation.stop();
+    var progress: Progress = .{ .io = std.testing.io, .writer = &output.writer, .label = "Applying", .operation = &operation };
+    try progress.start();
+    operation.totals(100, 2);
+    try std.testing.expect(watcher.last().step == null);
+    operation.phase("Checking files", 0, 2);
+    const step = watcher.last().step.?;
+    try std.testing.expectEqualStrings("Checking files", step.label);
+    try std.testing.expectEqual(@as(u64, 0), step.done_bytes);
+    try std.testing.expectEqual(@as(u64, 0), step.total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), step.done_files);
+    try std.testing.expectEqual(@as(u64, 2), step.total_files);
+    operation.last_report_ns = 0;
+    operation.advanceWork(0, 1);
+    try std.testing.expectEqual(@as(u64, 1), watcher.last().step.?.done_files);
+    try std.testing.expectEqual(@as(u64, 100), watcher.last().total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), watcher.last().done_bytes);
+    operation.phase("Verifying", 0, 0);
+    try std.testing.expectEqual(@as(u64, 0), watcher.last().step.?.total_files);
+    operation.finish();
+    try std.testing.expect(watcher.last().ended);
+    try std.testing.expect(watcher.last().step == null);
+}
+
+test "a display whose final write fails reports that it ended once" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var buffer: [13]u8 = undefined;
+    var tight: std.Io.Writer = .fixed(&buffer);
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&tight, watcher.watch());
+    defer watchProgress(&tight, null) catch unreachable;
+
+    var progress: Progress = .{ .io = std.testing.io, .writer = &tight, .label = "Unpacking", .total_bytes = 10 };
+    const Drive = struct {
+        fn run(display: *Progress) !void {
+            errdefer display.abort();
+            try display.start();
+            try display.finish();
+        }
+    };
+    try std.testing.expectError(error.WriteFailed, Drive.run(&progress));
+    try std.testing.expectEqual(@as(usize, 1), watcher.endedCount());
+}
+
+test "a stopped operation reports what it reached" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&output.writer, watcher.watch());
+    defer watchProgress(&output.writer, null) catch unreachable;
+
+    var operation: Operation = .{ .io = std.testing.io, .writer = &output.writer };
+    defer operation.stop();
+    var progress: Progress = .{ .io = std.testing.io, .writer = &output.writer, .label = "Applying", .operation = &operation };
+    try progress.start();
+    operation.totals(100, 2);
+    operation.complete(60, 1);
+    operation.stop();
+    try expectReport(.{ .label = "Applying", .done_bytes = 60, .total_bytes = 100, .done_files = 1, .total_files = 2, .ended = true }, watcher.last());
+    try std.testing.expectEqual(@as(usize, 1), watcher.endedCount());
+}
+
+test "a finished operation reports its totals as done" {
+    const previous = streams;
+    defer streams = previous;
+    streams = .{ .{}, .{} };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var watcher: TestWatcher = .{};
+    defer watcher.deinit();
+    try watchProgress(&output.writer, watcher.watch());
+    defer watchProgress(&output.writer, null) catch unreachable;
+
+    var operation: Operation = .{ .io = std.testing.io, .writer = &output.writer };
+    defer operation.stop();
+    var progress: Progress = .{ .io = std.testing.io, .writer = &output.writer, .label = "Applying", .operation = &operation };
+    try progress.start();
+    operation.totals(100, 2);
+    operation.complete(60, 1);
+    operation.finish();
+    try expectReport(.{ .label = "Applying", .done_bytes = 100, .total_bytes = 100, .done_files = 2, .total_files = 2, .ended = true }, watcher.last());
+    try std.testing.expectEqual(@as(usize, 1), watcher.endedCount());
 }
